@@ -1,0 +1,13 @@
+node_modules/
+
+# Environment files - never commit secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
