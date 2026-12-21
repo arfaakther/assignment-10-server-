@@ -24,6 +24,22 @@ const description = z
 const image = z.string().trim().min(1, "Image is required").max(2048);
 const district = z.string().trim().min(1, "District is required").max(100);
 const harvestDate = z.coerce.date({ error: "Harvest date must be a valid date" });
+
+// Calendar date (YYYY-MM-DD) of `date` in Bangladesh (Asia/Dhaka).
+// Comparing these strings compares Dhaka calendar days lexicographically,
+// so a valid future Bangladesh date is never rejected just because its
+// UTC timestamp falls on the previous UTC day (and vice versa).
+const BANGLADESH_TIME_ZONE = "Asia/Dhaka";
+const dhakaCalendarDate = (date) =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: BANGLADESH_TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+
+const isFutureHarvestDate = (date) =>
+  dhakaCalendarDate(date) > dhakaCalendarDate(new Date());
 const totalKg = z
   .number()
   .int("Total quantity must be a whole number")
@@ -55,6 +71,12 @@ export const createBatchSchema = z
   .refine((data) => data.minOrderKg <= data.totalKg, {
     message: "Minimum order cannot exceed total quantity",
     path: ["minOrderKg"],
+  })
+  // Creation only: harvest date must be a FUTURE calendar date in
+  // Bangladesh — yesterday and today (Asia/Dhaka) are both rejected.
+  .refine((data) => isFutureHarvestDate(data.harvestDate), {
+    message: "Harvest date must be in the future",
+    path: ["harvestDate"],
   });
 
 // PATCH /api/batches/:id (owner, open batches) — all optional, at least
