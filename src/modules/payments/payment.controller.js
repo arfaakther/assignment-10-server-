@@ -3,6 +3,7 @@ import {
   failedCallbackSchema,
   initiatePaymentSchema,
   ipnCallbackSchema,
+  myPaymentsQuerySchema,
   successCallbackSchema,
   validateWith,
 } from "./payment.validation.js";
@@ -32,7 +33,29 @@ const callbackResult = (res, message, result) => {
   });
 };
 
+// GET /api/payments/my-payments — the authenticated buyer's history.
+export const getMyPayments = async (req, res, next) => {
+  try {
+    const query = validateWith(myPaymentsQuerySchema, req.query);
+    const { payments, pagination } = await paymentService.listBuyerPayments(
+      req.user.id,
+      query
+    );
+
+    res.status(200).json({
+      success: true,
+      message: "Payments retrieved successfully",
+      data: payments,
+      pagination,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // POST /api/payments/initiate — buyer only (route middleware).
+// (Also routed as POST /api/payments/retry: same handler, same guards —
+// retrying is just initiating again for an unpaid/failed order.)
 export const initiatePayment = async (req, res, next) => {
   try {
     const { orderId } = validateWith(initiatePaymentSchema, req.body);

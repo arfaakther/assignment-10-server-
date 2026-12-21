@@ -14,8 +14,9 @@ import {
 const router = Router();
 
 // Specific "mine" routes are registered BEFORE "/:id" so neither
-// "mine" nor "operator" is ever read as an order id.
+// "mine"/"my-orders" nor "operator" is ever read as an order id.
 router.get("/orders/mine", verifyJwt, requireRole("user"), getMyOrders);
+router.get("/orders/my-orders", verifyJwt, requireRole("user"), getMyOrders);
 router.get(
   "/orders/operator/mine",
   verifyJwt,

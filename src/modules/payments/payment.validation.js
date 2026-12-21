@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { validateWith } from "../crops/crop.validation.js";
+import { PAYMENT_STATUSES as GATEWAY_PAYMENT_STATUSES } from "./payment.model.js";
 
 /**
  * Input validation for the Payments module (existing Zod setup).
@@ -32,6 +33,13 @@ export const failedCallbackSchema = z.object({
   tran_id: z.string().trim().min(1, "tran_id is required").max(30),
   val_id: z.string().trim().max(50).optional(),
   card_type: z.string().trim().max(50).optional(),
+});
+
+// GET /api/payments/my-payments — buyer's payment history.
+export const myPaymentsQuerySchema = z.object({
+  status: z.enum(GATEWAY_PAYMENT_STATUSES).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
 export const ipnCallbackSchema = z.object({

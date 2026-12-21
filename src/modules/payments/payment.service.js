@@ -106,17 +106,39 @@ export const initiatePayment = async (orderId, buyer) => {
   // Atomically claim this order for ONE payment attempt. If two
   // initiations race, only one stores its tranId; the other gets 409
   // instead of creating a conflicting gateway session.
+  //
+  // Retry trap fixed here: if a previous attempt was ABANDONED (buyer
+  // closed the gateway tab — no fail/cancel callback ever arrives to
+  // release the claim), the stored tranId would otherwise block every
+  // retry forever. So a claim older than CLAIM_TTL_MS may be taken
+  // over atomically (guarded by the exact stale tranId value): only
+  // one takeover can win, and callbacks for the superseded tranId no
+  // longer match the order, so they are safely rejected downstream.
+  // The claim's age is measured from the order's updatedAt, which the
+  // claim update itself refreshes.
+  const CLAIM_TTL_MS = 15 * 60 * 1000;
   const tranId = generateTranId();
-  const claimed = await Order.findOneAndUpdate(
-    {
-      _id: order._id,
-      status: "pending_payment",
-      paymentStatus: { $in: ["unpaid", "failed"] },
-      tranId: { $exists: false },
-    },
-    { $set: { tranId, paymentStatus: "unpaid" } },
-    { returnDocument: "after", lean: true }
-  );
+  const claimFilter = {
+    _id: order._id,
+    status: "pending_payment",
+    paymentStatus: { $in: ["unpaid", "failed"] },
+  };
+
+  let claimed = null;
+  if (!order.tranId) {
+    claimed = await Order.findOneAndUpdate(
+      { ...claimFilter, tranId: { $exists: false } },
+      { $set: { tranId, paymentStatus: "unpaid" } },
+      { returnDocument: "after", lean: true }
+    );
+  } else if (Date.now() - new Date(order.updatedAt).getTime() >= CLAIM_TTL_MS) {
+    claimed = await Order.findOneAndUpdate(
+      { ...claimFilter, tranId: order.tranId },
+      { $set: { tranId, paymentStatus: "unpaid" } },
+      { returnDocument: "after", lean: true }
+    );
+  }
+
   if (!claimed) {
     const current = await Order.findById(orderId).lean();
     if (current?.tranId) {
@@ -400,4 +422,42 @@ export const handleFailedPayment = async (
   );
 
   return { outcome: "recorded", order: updated || order, payment };
+};
+
+// ---------------------------------------------------------------------------
+// Buyer payment history
+// ---------------------------------------------------------------------------
+
+/**
+ * A buyer's payment history, derived from their own orders (payments
+ * are looked up by the buyer's order ids — never by a client-supplied
+ * email or buyer id). valId (the gateway validation id) is withheld
+ * from the buyer-facing response; no credentials are ever exposed.
+ */
+export const listBuyerPayments = async (buyerId, query) => {
+  const buyerOrders = await Order.find({ buyerId }).select("_id").lean();
+  const orderIds = buyerOrders.map((o) => o._id);
+
+  const filter = {
+    orderId: { $in: orderIds },
+    ...(query.status ? { status: query.status } : {}),
+  };
+
+  const total = await Payment.countDocuments(filter);
+  const payments = await Payment.find(filter)
+    .select("-valId")
+    .sort({ createdAt: -1 })
+    .skip((query.page - 1) * query.limit)
+    .limit(query.limit)
+    .lean();
+
+  return {
+    payments,
+    pagination: {
+      page: query.page,
+      limit: query.limit,
+      total,
+      totalPages: Math.ceil(total / query.limit) || 0,
+    },
+  };
 };

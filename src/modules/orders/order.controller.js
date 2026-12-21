@@ -1,5 +1,6 @@
 import * as orderService from "./order.service.js";
 import {
+  buyerOrdersQuerySchema,
   createOrderSchema,
   orderIdSchema,
   orderListQuerySchema,
@@ -30,10 +31,11 @@ export const createOrder = async (req, res, next) => {
   }
 };
 
-// GET /api/orders/mine — the authenticated buyer's own orders.
+// GET /api/orders/mine and /api/orders/my-orders — the authenticated
+// buyer's own orders (same handler; my-orders adds search support).
 export const getMyOrders = async (req, res, next) => {
   try {
-    const query = validateWith(orderListQuerySchema, req.query);
+    const query = validateWith(buyerOrdersQuerySchema, req.query);
     const { orders, pagination } = await orderService.listBuyerOrders(
       req.user.id,
       query

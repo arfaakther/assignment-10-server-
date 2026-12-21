@@ -3,6 +3,7 @@ import { verifyJwt, requireRole } from "../../middleware/auth.middleware.js";
 import {
   cancelCallback,
   failCallback,
+  getMyPayments,
   initiatePayment,
   ipnCallback,
   successCallback,
@@ -10,8 +11,14 @@ import {
 
 const router = Router();
 
-// Buyer initiation: verified JWT + role "user" (req.user from MongoDB).
+// Buyer payment history (own payments only, derived from own orders).
+router.get("/payments/my-payments", verifyJwt, requireRole("user"), getMyPayments);
+
+// Buyer initiation / retry: verified JWT + role "user" (req.user from
+// MongoDB). "/retry" is an alias of "/initiate" — same service logic
+// and guards (only unpaid/failed pending orders, one live claim).
 router.post("/payments/initiate", verifyJwt, requireRole("user"), initiatePayment);
+router.post("/payments/retry", verifyJwt, requireRole("user"), initiatePayment);
 
 // Public callbacks: SSLCommerz (browser redirect + server-to-server
 // IPN) must be able to reach these without a session. That is safe

@@ -26,6 +26,9 @@ const httpError = (statusCode, message) => {
 // Money: avoid float artefacts like 99.98999999999999 in totals.
 const roundMoney = (amount) => Math.round(amount * 100) / 100;
 
+// Turn user input into a safe MongoDB regex (literal text, not a pattern).
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const paginatedOrders = async (filter, { page, limit }, select) => {
   const total = await Order.countDocuments(filter);
   let query = Order.find(filter)
@@ -113,26 +116,64 @@ export const createOrder = async (data, buyer) => {
   return order.toObject();
 };
 
-/** The buyer's own orders (newest first, paginated). */
+/**
+ * The buyer's own orders (newest first, paginated), optionally filtered
+ * by order/payment status and searched by order id, batch title, or
+ * crop name. Always scoped to buyerId — search can never widen scope.
+ */
 export const listBuyerOrders = async (buyerId, query) => {
+  const searchClauses = query.search
+    ? [
+        { batchTitle: { $regex: escapeRegExp(query.search), $options: "i" } },
+        { cropName: { $regex: escapeRegExp(query.search), $options: "i" } },
+        // _id equality only for well-formed 24-hex input (avoids cast errors).
+        ...( /^[0-9a-fA-F]{24}$/.test(query.search) ? [{ _id: query.search }] : []),
+      ]
+    : [];
+
   const filter = {
     buyerId,
     ...(query.status ? { status: query.status } : {}),
     ...(query.paymentStatus ? { paymentStatus: query.paymentStatus } : {}),
+    ...(searchClauses.length ? { $or: searchClauses } : {}),
   };
   return paginatedOrders(filter, query);
 };
 
-/** One order, only if it belongs to this buyer (404 unknown, 403 not owner). */
+/**
+ * One order, only if it belongs to this buyer. Another buyer's order
+ * returns the same 404 as a nonexistent one, so existence of other
+ * people's orders is never leaked. Includes live batch availability
+ * alongside the order's snapshots.
+ */
 export const getBuyerOrderById = async (id, buyerId) => {
   const order = await Order.findById(id).lean();
-  if (!order) {
+  if (!order || String(order.buyerId) !== String(buyerId)) {
     throw httpError(404, "Order not found");
   }
-  if (String(order.buyerId) !== String(buyerId)) {
-    throw httpError(403, "You can only access your own orders");
-  }
-  return order;
+
+  const batch = await Batch.findById(order.batchId)
+    .select("title cropName category image district harvestDate status availableKg totalKg pricePerKg")
+    .lean();
+
+  return {
+    ...order,
+    batchInfo: batch
+      ? {
+          id: String(batch._id),
+          title: batch.title,
+          cropName: batch.cropName,
+          category: batch.category,
+          image: batch.image,
+          district: batch.district,
+          harvestDate: batch.harvestDate,
+          status: batch.status,
+          availableKg: batch.availableKg,
+          totalKg: batch.totalKg,
+          pricePerKg: batch.pricePerKg,
+        }
+      : null,
+  };
 };
 
 /**

@@ -44,5 +44,10 @@ export const orderListQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
+// Buyer "my orders" (+ search by order id, batch title, or crop name).
+export const buyerOrdersQuerySchema = orderListQuerySchema.extend({
+  search: z.string().trim().min(1).max(100).optional(),
+});
+
 // Route param: must look like a MongoDB ObjectId.
 export const orderIdSchema = objectId("order");
