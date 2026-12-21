@@ -115,18 +115,15 @@ export const updateCrop = async (id, data) => {
  * Delete guard: a crop used by harvest batches must not be deleted
  * (AGENTS.md rule 8) — the admin should deactivate it instead.
  *
- * No Batch model exists yet (the Batches module is a later task), and
- * this function must not invent a fake collection. Instead it checks
- * Mongoose's model registry: once the Batches module registers its
- * Batch model, this guard starts checking real batches automatically.
- * TODO(Batches): when that module is built, confirm the name of its
- * crop reference field (`crop` assumed below) and adjust if needed.
+ * Checks Mongoose's model registry for the Batch model (registered by
+ * the Batches module). The Batch schema references its crop via the
+ * `cropId` field, so that is what is matched here.
  */
 const assertCropNotUsedByBatch = async (cropId) => {
   const Batch = mongoose.models.Batch;
-  if (!Batch) return; // Batches module not built yet — nothing can reference crops.
+  if (!Batch) return; // Batches module not loaded — nothing can reference crops.
 
-  const referencingBatch = await Batch.exists({ crop: cropId });
+  const referencingBatch = await Batch.exists({ cropId });
   if (referencingBatch) {
     throw httpError(
       409,

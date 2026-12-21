@@ -76,7 +76,14 @@ const findUserById = async (id) => {
   }
 
   const projection = {
-    projection: { _id: 1, email: 1, name: 1, role: 1, isVerified: 1 },
+    projection: {
+      _id: 1,
+      email: 1,
+      name: 1,
+      role: 1,
+      isVerified: 1,
+      farmName: 1,
+    },
   };
   const collection = db.collection("user");
 
@@ -110,6 +117,7 @@ export const requireRole = (...allowedRoles) => async (req, res, next) => {
       name: user.name,
       role: user.role ?? "user",
       isVerified: user.isVerified ?? false,
+      farmName: user.farmName ?? "",
     };
 
     if (!allowedRoles.includes(req.user.role)) {
@@ -127,5 +135,23 @@ export const requireRole = (...allowedRoles) => async (req, res, next) => {
 
 // Convenience for admin-only routes.
 export const requireAdmin = requireRole("admin");
+
+// Verified-operator gate (e.g. managing harvest batches): the caller must
+// have role "operator" in MongoDB AND isVerified === true. Unverified
+// operators get 403 and cannot act until an admin verifies them.
+// (Runs after verifyJwt; reuses requireRole's fresh DB lookup.)
+export const requireVerifiedOperator = (req, res, next) => {
+  requireRole("operator")(req, res, (error) => {
+    if (error) return next(error);
+    if (!req.user.isVerified) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Forbidden. Only verified operators can perform this action.",
+      });
+    }
+    next();
+  });
+};
 
 export default verifyJwt;
