@@ -266,18 +266,19 @@ export const updateBatch = async (id, data, operator) => {
 
 /**
  * Delete guard: a batch with orders must not be deleted.
- * No Order model exists yet (Orders is a later module) and no fake
- * order data is invented — this checks Mongoose's model registry, so
- * the guard activates automatically once the Orders module registers
- * its model. TODO(Orders): confirm its batch reference field name
- * (`batch` assumed below) and which statuses count as "confirmed".
- * Until then, no orders can exist, so owner deletion is safe.
+ * The Order model (Orders module) references its batch via `batchId`.
+ * Any non-cancelled order blocks deletion: a pending/unpaid order has
+ * not reserved stock yet, but deleting its batch would still strand
+ * it. Cancelled orders (e.g. failed/refunded payments) do not block.
  */
 const assertNoOrdersForBatch = async (batchId) => {
   const Order = mongoose.models.Order;
-  if (!Order) return;
+  if (!Order) return; // Orders module not loaded — no orders can exist.
 
-  const order = await Order.exists({ batch: batchId });
+  const order = await Order.exists({
+    batchId,
+    status: { $ne: "cancelled" },
+  });
   if (order) {
     throw httpError(409, "This batch has orders and cannot be deleted");
   }
