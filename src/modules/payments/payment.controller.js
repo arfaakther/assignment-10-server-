@@ -7,15 +7,43 @@ import {
   successCallbackSchema,
   validateWith,
 } from "./payment.validation.js";
+import { env } from "../../config/env.js";
 
 /**
  * Payment HTTP handlers.
  * - Initiation is buyer-authenticated (route middleware) and returns
  *   the gateway URL; amounts always come from the saved order.
- * - Callbacks are public (SSLCommerz reaches them server-to-server /
- *   via browser redirect) and their payloads are never trusted: the
- *   service re-validates every success against SSLCommerz first.
+ * - Browser callbacks (success/fail/cancel) are public and their
+ *   payloads are never trusted: the service re-validates every success
+ *   against SSLCommerz first, and only then do we redirect the buyer
+ *   to the frontend page for the verified outcome.
+ * - IPN is server-to-server: it never redirects, always JSON.
  */
+
+// Frontend origin for post-payment redirects (validated FRONTEND_URL env).
+const frontendOrigin = env.FRONTEND_URL.replace(/\/+$/, "");
+
+const FRONTEND_PATHS = {
+  success: "/dashboard/user/payments/success",
+  failed: "/dashboard/user/payments/failed",
+  cancelled: "/dashboard/user/payments/cancelled",
+};
+
+/**
+ * Build a frontend redirect URL for a payment outcome. The order id
+ * always comes from our database result (order/payment record), never
+ * from callback parameters, and the origin is only ever FRONTEND_URL.
+ */
+export const buildFrontendRedirectUrl = (kind, orderId) => {
+  const url = new URL(FRONTEND_PATHS[kind], `${frontendOrigin}/`);
+  if (orderId) url.searchParams.set("orderId", String(orderId));
+  return url.toString();
+};
+
+const redirectToFrontend = (res, kind, result) => {
+  const orderId = result.order?._id ?? result.payment?.orderId;
+  return res.redirect(302, buildFrontendRedirectUrl(kind, orderId));
+};
 
 const callbackResult = (res, message, result) => {
   const { order, payment } = result;
@@ -71,41 +99,39 @@ export const initiatePayment = async (req, res, next) => {
   }
 };
 
-// POST /api/payments/success — public gateway redirect callback.
+// POST /api/payments/success — public gateway browser callback.
+// Only a gateway-verified transaction (service re-validates first)
+// reaches the redirect; validation failures stay JSON errors and
+// never mark anything paid. refund_pending also lands here: the
+// payment itself succeeded (the frontend page shows the order's
+// actual status, including the pending refund).
 export const successCallback = async (req, res, next) => {
   try {
     const body = validateWith(successCallbackSchema, req.body);
     const result = await paymentService.handleSuccessCallback(body);
-
-    const message =
-      result.outcome === "confirmed"
-        ? "Payment validated and order confirmed"
-        : result.outcome === "refund_pending"
-          ? "Payment validated; order cancelled pending refund"
-          : "Payment already processed";
-    callbackResult(res, message, result);
+    return redirectToFrontend(res, "success", result);
   } catch (error) {
     next(error);
   }
 };
 
-// POST /api/payments/fail — public gateway callback.
+// POST /api/payments/fail — public gateway browser callback.
 export const failCallback = async (req, res, next) => {
   try {
     const body = validateWith(failedCallbackSchema, req.body);
     const result = await paymentService.handleFailedPayment(body, "FAILED");
-    callbackResult(res, "Payment failure recorded", result);
+    return redirectToFrontend(res, "failed", result);
   } catch (error) {
     next(error);
   }
 };
 
-// POST /api/payments/cancel — public gateway callback.
+// POST /api/payments/cancel — public gateway browser callback.
 export const cancelCallback = async (req, res, next) => {
   try {
     const body = validateWith(failedCallbackSchema, req.body);
     const result = await paymentService.handleFailedPayment(body, "CANCELLED");
-    callbackResult(res, "Payment cancellation recorded", result);
+    return redirectToFrontend(res, "cancelled", result);
   } catch (error) {
     next(error);
   }

@@ -11,6 +11,12 @@ const envSchema = z.object({
     .default("development"),
   // Frontend (Next.js) origin allowed by CORS
   CLIENT_URL: z.url().default("http://localhost:3000"),
+  // Frontend origin used to build buyer redirects after payment
+  // callbacks (success/fail/cancel pages). Validated as a URL at
+  // startup; kept separate from CLIENT_URL (CORS) and BETTER_AUTH_URL
+  // (this backend's own public URL). In production set this to the
+  // deployed frontend origin, e.g. https://your-shop.example.com.
+  FRONTEND_URL: z.url().default("http://localhost:3000"),
   // Leave empty until you add your real MongoDB connection string.
   // Empty is allowed for now so the health check can still run.
   MONGODB_URI: z.string().trim().default(""),
