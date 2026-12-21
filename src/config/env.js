@@ -27,6 +27,21 @@ const envSchema = z.object({
   // Console; Google sign-in stays disabled while either value is empty.
   GOOGLE_CLIENT_ID: z.string().trim().default(""),
   GOOGLE_CLIENT_SECRET: z.string().trim().default(""),
+  // SSLCommerz payment gateway. All optional at startup: while the store
+  // credentials or callback URLs are empty, the backend still runs and
+  // payment initiation returns a clear "not configured" error instead.
+  // SSLCOMMERZ_IS_LIVE must be exactly "true" or "false" (default sandbox).
+  SSLCOMMERZ_STORE_ID: z.string().trim().default(""),
+  SSLCOMMERZ_STORE_PASSWORD: z.string().trim().default(""),
+  SSLCOMMERZ_IS_LIVE: z
+    .string()
+    .trim()
+    .default("false")
+    .transform((value) => value === "true"),
+  SSLCOMMERZ_SUCCESS_URL: z.string().trim().default(""),
+  SSLCOMMERZ_FAIL_URL: z.string().trim().default(""),
+  SSLCOMMERZ_CANCEL_URL: z.string().trim().default(""),
+  SSLCOMMERZ_IPN_URL: z.string().trim().default(""),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

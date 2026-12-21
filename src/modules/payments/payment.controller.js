@@ -1,0 +1,124 @@
+import * as paymentService from "./payment.service.js";
+import {
+  failedCallbackSchema,
+  initiatePaymentSchema,
+  ipnCallbackSchema,
+  successCallbackSchema,
+  validateWith,
+} from "./payment.validation.js";
+
+/**
+ * Payment HTTP handlers.
+ * - Initiation is buyer-authenticated (route middleware) and returns
+ *   the gateway URL; amounts always come from the saved order.
+ * - Callbacks are public (SSLCommerz reaches them server-to-server /
+ *   via browser redirect) and their payloads are never trusted: the
+ *   service re-validates every success against SSLCommerz first.
+ */
+
+const callbackResult = (res, message, result) => {
+  const { order, payment } = result;
+  res.status(200).json({
+    success: true,
+    message,
+    data: {
+      outcome: result.outcome,
+      orderId: order ? String(order._id) : payment?.orderId,
+      tranId: payment?.tranId,
+      orderStatus: order?.status,
+      paymentStatus: order?.paymentStatus,
+      paymentRecordStatus: payment?.status,
+    },
+  });
+};
+
+// POST /api/payments/initiate — buyer only (route middleware).
+export const initiatePayment = async (req, res, next) => {
+  try {
+    const { orderId } = validateWith(initiatePaymentSchema, req.body);
+    const result = await paymentService.initiatePayment(orderId, req.user);
+
+    res.status(200).json({
+      success: true,
+      message: "Payment initiated successfully",
+      data: result,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// POST /api/payments/success — public gateway redirect callback.
+export const successCallback = async (req, res, next) => {
+  try {
+    const body = validateWith(successCallbackSchema, req.body);
+    const result = await paymentService.handleSuccessCallback(body);
+
+    const message =
+      result.outcome === "confirmed"
+        ? "Payment validated and order confirmed"
+        : result.outcome === "refund_pending"
+          ? "Payment validated; order cancelled pending refund"
+          : "Payment already processed";
+    callbackResult(res, message, result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// POST /api/payments/fail — public gateway callback.
+export const failCallback = async (req, res, next) => {
+  try {
+    const body = validateWith(failedCallbackSchema, req.body);
+    const result = await paymentService.handleFailedPayment(body, "FAILED");
+    callbackResult(res, "Payment failure recorded", result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// POST /api/payments/cancel — public gateway callback.
+export const cancelCallback = async (req, res, next) => {
+  try {
+    const body = validateWith(failedCallbackSchema, req.body);
+    const result = await paymentService.handleFailedPayment(body, "CANCELLED");
+    callbackResult(res, "Payment cancellation recorded", result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// POST /api/payments/ipn — server-to-server Instant Payment Notification.
+// VALID goes through the same validation + idempotency path as the
+// success redirect; FAILED/CANCELLED take the failure path; anything
+// else (EXPIRED, UNATTEMPTED, …) is acknowledged without state changes.
+export const ipnCallback = async (req, res, next) => {
+  try {
+    const body = validateWith(ipnCallbackSchema, req.body);
+    const ipnStatus = body.status.toUpperCase();
+
+    if (ipnStatus === "VALID") {
+      if (!body.val_id) {
+        return res.status(400).json({
+          success: false,
+          message: "Payment validation failed",
+        });
+      }
+      const result = await paymentService.handleSuccessCallback(body);
+      return callbackResult(res, "IPN payment processed", result);
+    }
+
+    if (ipnStatus === "FAILED" || ipnStatus === "CANCELLED") {
+      const result = await paymentService.handleFailedPayment(body, ipnStatus);
+      return callbackResult(res, "IPN payment recorded", result);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "IPN notification received",
+      data: { ignored: true, ipnStatus },
+    });
+  } catch (error) {
+    next(error);
+  }
+};

@@ -115,9 +115,10 @@ const orderSchema = new mongoose.Schema(
       enum: PAYMENT_STATUSES,
       default: "unpaid",
     },
-    // SSLCommerz transaction id. Set only by the future Payments module
-    // after server-side validation. Sparse-unique so multiple orders
-    // without one yet are fine, but a real tran id can never repeat.
+    // SSLCommerz transaction id. Claimed by the Payments module when a
+    // payment attempt is initiated (sparse-unique, so orders without
+    // one yet are fine, but a real tran id can never repeat) and
+    // cleared again if that attempt fails, so the buyer can retry.
     tranId: {
       type: String,
       trim: true,
