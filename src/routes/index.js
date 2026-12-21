@@ -5,6 +5,7 @@ import batchRoutes from "../modules/batches/batch.routes.js";
 import orderRoutes from "../modules/orders/order.routes.js";
 import paymentRoutes from "../modules/payments/payment.routes.js";
 import adminRoutes from "../modules/admin/admin.routes.js";
+import operatorSalesRoutes from "../modules/operator/operator-sales.routes.js";
 
 const router = Router();
 
@@ -16,6 +17,10 @@ router.use(cropRoutes);
 router.use(batchRoutes);
 router.use(orderRoutes);
 router.use(paymentRoutes);
+// Operator sales BEFORE admin: the admin router applies its
+// admin-only middleware at router level, which would otherwise
+// intercept (and 403) any later-mounted non-admin routes.
+router.use(operatorSalesRoutes);
 router.use(adminRoutes);
 
 export default router;
