@@ -48,6 +48,17 @@ const envSchema = z.object({
   SSLCOMMERZ_FAIL_URL: z.string().trim().default(""),
   SSLCOMMERZ_CANCEL_URL: z.string().trim().default(""),
   SSLCOMMERZ_IPN_URL: z.string().trim().default(""),
+  // Gemini AI assistant. Optional at startup like payments: while the key
+  // is empty the backend runs normally and the AI endpoint returns a
+  // clear "not configured" error instead of crashing.
+  GEMINI_API_KEY: z.string().trim().default(""),
+  GEMINI_MODEL: z.string().trim().min(1).default("gemini-2.5-flash"),
+  GEMINI_TIMEOUT_MS: z.coerce.number().int().positive().default(20000),
+  // Base URL override mainly for tests (mock Gemini server); leave unset
+  // in production to use the official Google endpoint.
+  GEMINI_API_BASE_URL: z
+    .url()
+    .default("https://generativelanguage.googleapis.com"),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

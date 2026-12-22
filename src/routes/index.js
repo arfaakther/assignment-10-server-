@@ -6,6 +6,7 @@ import orderRoutes from "../modules/orders/order.routes.js";
 import paymentRoutes from "../modules/payments/payment.routes.js";
 import adminRoutes from "../modules/admin/admin.routes.js";
 import operatorSalesRoutes from "../modules/operator/operator-sales.routes.js";
+import aiRoutes from "../modules/ai/ai.routes.js";
 
 const router = Router();
 
@@ -21,6 +22,8 @@ router.use(paymentRoutes);
 // admin-only middleware at router level, which would otherwise
 // intercept (and 403) any later-mounted non-admin routes.
 router.use(operatorSalesRoutes);
+// AI assistant also BEFORE admin (same router-level middleware reason).
+router.use(aiRoutes);
 router.use(adminRoutes);
 
 export default router;

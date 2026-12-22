@@ -154,4 +154,21 @@ export const requireVerifiedOperator = (req, res, next) => {
   });
 };
 
+// Buyer-or-verified-operator gate (e.g. the AI assistant): role "user"
+// from MongoDB, OR role "operator" with isVerified === true. Admins and
+// unverified operators get 403. (Same composition pattern as above.)
+export const requireBuyerOrVerifiedOperator = (req, res, next) => {
+  requireRole("user", "operator")(req, res, (error) => {
+    if (error) return next(error);
+    if (req.user.role === "operator" && !req.user.isVerified) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Forbidden. Only verified operators can perform this action.",
+      });
+    }
+    next();
+  });
+};
+
 export default verifyJwt;
