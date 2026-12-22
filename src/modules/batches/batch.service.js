@@ -180,6 +180,7 @@ const getOwnedBatchOrThrow = async (id, operatorId) => {
  * Update a batch (owner only).
  * - Field edits are allowed only while status is "open".
  * - Status may move only along STATUS_TRANSITIONS.
+ * - Cancelling is blocked while paid orders exist (see below).
  * - totalKg may not go below what is already sold
  *   (sold = totalKg - availableKg); availableKg is recalculated as
  *   newTotalKg - soldKg, so sold quantity can never be edited directly.
@@ -207,6 +208,15 @@ export const updateBatch = async (id, data, operator) => {
 
   if (hasFieldEdits && batch.status !== "open") {
     throw httpError(409, "Only open batches can be edited");
+  }
+
+  // Cancelling a batch with PAID orders would strand money already
+  // taken — block it. Paid orders must go through the refund flow
+  // first. Unpaid/pending orders do not block: no payment was taken
+  // and no inventory deducted for them, and they are left untouched
+  // (never deleted, never marked failed) by cancellation.
+  if (requestedStatus === "cancelled" && batch.status !== "cancelled") {
+    await assertNoPaidOrdersForBatch(id);
   }
 
   // Changing the crop re-validates it and refreshes the snapshots.
@@ -241,7 +251,10 @@ export const updateBatch = async (id, data, operator) => {
     {
       _id: id,
       operatorId: batch.operatorId,
-      ...(hasFieldEdits ? { status: "open" } : {}),
+      // Guard on the status we read: field edits require "open" (already
+      // checked above), pure transitions must not race a concurrent
+      // status change (e.g. a payment confirming in between).
+      status: batch.status,
     },
     { $set: updates },
     { returnDocument: "after", runValidators: true, lean: true }
@@ -281,6 +294,31 @@ const assertNoOrdersForBatch = async (batchId) => {
   });
   if (order) {
     throw httpError(409, "This batch has orders and cannot be deleted");
+  }
+};
+
+/**
+ * Cancel guard: a batch with PAID orders cannot be cancelled.
+ * Paid = paymentStatus "paid" on a successfully processed order
+ * (confirmed/dispatched/delivered) — the same definition the operator
+ * sales statistics use. Such orders must be resolved through the
+ * refund flow (refund_pending/refunded) first; cancelling over them
+ * would silently strand paid money. Unpaid orders never block.
+ */
+const assertNoPaidOrdersForBatch = async (batchId) => {
+  const Order = mongoose.models.Order;
+  if (!Order) return; // Orders module not loaded — no orders can exist.
+
+  const paidOrder = await Order.exists({
+    batchId,
+    paymentStatus: "paid",
+    status: { $in: ["confirmed", "dispatched", "delivered"] },
+  });
+  if (paidOrder) {
+    throw httpError(
+      409,
+      "This batch has paid orders and cannot be cancelled. Paid orders must be refunded first."
+    );
   }
 };
 
