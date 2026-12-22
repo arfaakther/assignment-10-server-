@@ -31,6 +31,11 @@ const dateOnly = (date) =>
 const GENERAL_QUESTION_WORDS = [
   "available", "harvest", "harvests", "crop", "crops", "show", "list",
   "what", "any", "today", "buy", "order", "price", "prices",
+  // Common question verbs — without these, "Give me available crop
+  // list" was misread as a specific search for "give" and wrongly
+  // reported no matching batches.
+  "give", "tell", "find", "get", "see", "browse", "looking", "need",
+  "want", "please", "show", "display",
 ];
 
 const includesWholeWord = (text, word) =>
@@ -43,13 +48,26 @@ const includesWholeWord = (text, word) =>
  * empty result (so the model must say nothing matching is available).
  */
 const getBuyerBatchContext = async (message) => {
-  const openBatches = await Batch.find({ status: "open" })
-    .select("title cropName category district pricePerKg availableKg minOrderKg harvestDate deliveryCharge")
+  // Only genuinely purchasable batches belong in the answer context:
+  // open, with reservable stock (available minus reserved), and a
+  // harvest date that has not passed (Dhaka calendar day, same rule
+  // as order creation: harvest day itself is still orderable).
+  const dhakaTodayStart = new Date(`${dateOnly(new Date())}T00:00:00+06:00`);
+  const openBatches = await Batch.find({
+    status: "open",
+    availableKg: { $gt: 0 },
+    harvestDate: { $gte: dhakaTodayStart },
+  })
+    .select("title cropName category district pricePerKg availableKg reservedKg minOrderKg harvestDate deliveryCharge")
     .sort({ createdAt: -1 })
     .limit(50)
     .lean();
 
-  if (!openBatches.length) {
+  const inStock = openBatches.filter(
+    (b) => b.availableKg - (b.reservedKg ?? 0) > 0
+  );
+
+  if (!inStock.length) {
     return { batches: [], matched: false };
   }
 
@@ -58,7 +76,7 @@ const getBuyerBatchContext = async (message) => {
     .split(/[^a-z0-9]+/)
     .filter((word) => word.length >= 3);
 
-  const matched = openBatches.filter((batch) => {
+  const matched = inStock.filter((batch) => {
     const haystack =
       `${batch.title} ${batch.cropName} ${batch.category} ${batch.district}`.toLowerCase();
     return words.some((word) => haystack.includes(word));
@@ -79,7 +97,7 @@ const getBuyerBatchContext = async (message) => {
     specificWords.length === 0 &&
     GENERAL_QUESTION_WORDS.some((word) => includesWholeWord(lowerMessage, word));
   if (isGeneral) {
-    return { batches: openBatches.slice(0, 10), matched: true };
+    return { batches: inStock.slice(0, 10), matched: true };
   }
 
   return { batches: [], matched: false };
@@ -179,12 +197,13 @@ const generateReply = async (systemInstruction, history, message) => {
         signal: AbortSignal.timeout(env.GEMINI_TIMEOUT_MS),
       }
     );
-  } catch {
-    // Timeout or network failure — generic, no provider details.
-    throw httpError(502, "AI assistant is temporarily unavailable");
-  }
-
-  if (!response.ok) {
+  } catch (error) {
+    // Timeout/network failure. Log only safe diagnostics (error name
+    // distinguishes TimeoutError from other fetch failures) — never
+    // the key, headers, or prompt contents.
+    console.error(
+      `Gemini request failed before response: name=${error?.name || "Error"} message=${String(error?.message || "").slice(0, 200)} model=${env.GEMINI_MODEL}`
+    );
     throw httpError(502, "AI assistant is temporarily unavailable");
   }
 
@@ -192,6 +211,20 @@ const generateReply = async (systemInstruction, history, message) => {
   try {
     data = await response.json();
   } catch {
+    console.error(
+      `Gemini returned non-JSON response: httpStatus=${response.status} model=${env.GEMINI_MODEL}`
+    );
+    throw httpError(502, "AI assistant is temporarily unavailable");
+  }
+
+  if (!response.ok) {
+    // Safe provider diagnostics: HTTP status + Google's own error
+    // code/status/message (truncated). Never the key or credentials.
+    console.error(
+      `Gemini request failed: httpStatus=${response.status} ` +
+        `errorCode=${data?.error?.code ?? "n/a"} errorStatus=${data?.error?.status ?? "n/a"} ` +
+        `errorMessage=${String(data?.error?.message || "").slice(0, 300)} model=${env.GEMINI_MODEL}`
+    );
     throw httpError(502, "AI assistant is temporarily unavailable");
   }
 
@@ -200,6 +233,9 @@ const generateReply = async (systemInstruction, history, message) => {
     .join("")
     .trim();
   if (!reply) {
+    console.error(
+      `Gemini returned empty reply: httpStatus=${response.status} finishReason=${data?.candidates?.[0]?.finishReason ?? "n/a"} promptFeedback=${JSON.stringify(data?.promptFeedback ?? null).slice(0, 200)} model=${env.GEMINI_MODEL}`
+    );
     throw httpError(502, "AI assistant is temporarily unavailable");
   }
   return reply;
@@ -207,7 +243,18 @@ const generateReply = async (systemInstruction, history, message) => {
 
 /** Answer one chat turn for an authenticated buyer or verified operator. */
 export const askAssistant = async ({ message, history = [] }, user) => {
-  const systemInstruction = await buildSystemInstruction(message, user);
+  let systemInstruction;
+  try {
+    systemInstruction = await buildSystemInstruction(message, user);
+  } catch (error) {
+    // Context (MongoDB) failure: log only safe identifiers — error
+    // name/code, never connection strings or credentials — then let
+    // the existing error handler produce the 500 response.
+    console.error(
+      `AI context retrieval failed: name=${error?.name || "Error"} code=${error?.code ?? "n/a"}`
+    );
+    throw error;
+  }
   const reply = await generateReply(systemInstruction, history, message);
   return { reply, role: user.role };
 };

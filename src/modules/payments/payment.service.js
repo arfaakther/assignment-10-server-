@@ -1,7 +1,14 @@
 import crypto from "node:crypto";
+import mongoose from "mongoose";
 import Order from "../orders/order.model.js";
 import Payment from "./payment.model.js";
-import { decreaseAvailableKg } from "../batches/batch.service.js";
+import Batch from "../batches/batch.model.js";
+import {
+  decreaseAvailableKg,
+  releaseReservationForOrder,
+  tryReserveForOrder,
+  RESERVATION_TTL_MS,
+} from "../batches/batch.service.js";
 import { env } from "../../config/env.js";
 
 /**
@@ -103,6 +110,68 @@ export const initiatePayment = async (orderId, buyer) => {
     throw httpError(409, "This order cannot be paid now");
   }
 
+  // Batch eligibility recheck (H2): never start a gateway session for
+  // stock that is gone, closed, or past its harvest day. Uses the same
+  // harvest-day rule as order creation (orderable through harvest day).
+  const batch = await Batch.findById(order.batchId).lean();
+  if (!batch) {
+    throw httpError(409, "This batch is no longer available");
+  }
+  if (batch.status !== "open") {
+    throw httpError(
+      409,
+      `This batch is not open for payments (status: ${batch.status})`
+    );
+  }
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  if (batch.harvestDate < todayStart) {
+    throw httpError(409, "This batch's harvest date has already passed");
+  }
+  if (order.quantityKg < batch.minOrderKg) {
+    throw httpError(
+      400,
+      `Minimum order for this batch is ${batch.minOrderKg} kg`
+    );
+  }
+
+  // Reservation validity: a live reservation is extended for this
+  // genuine attempt; an expired/released/absent one is re-reserved
+  // atomically if stock still allows — never start a session without
+  // holding the stock this payment may consume.
+  const reservationStatus = order.reservationStatus ?? "none";
+  if (reservationStatus === "reserved") {
+    if (order.reservationExpiresAt && order.reservationExpiresAt <= new Date()) {
+      await releaseReservationForOrder(order._id);
+      const reReserved = await tryReserveForOrder(order);
+      if (!reReserved) {
+        throw httpError(
+          409,
+          "Your stock reservation has expired and the stock is no longer available. Please place a new order."
+        );
+      }
+    } else {
+      await Order.findOneAndUpdate(
+        { _id: order._id, reservationStatus: "reserved" },
+        {
+          $set: {
+            reservationExpiresAt: new Date(Date.now() + RESERVATION_TTL_MS),
+          },
+        }
+      );
+    }
+  } else if (reservationStatus === "consumed") {
+    throw httpError(409, "This order cannot be paid now");
+  } else {
+    const reserved = await tryReserveForOrder(order);
+    if (!reserved) {
+      throw httpError(
+        409,
+        "Insufficient stock available to reserve for this order"
+      );
+    }
+  }
+
   // Atomically claim this order for ONE payment attempt. If two
   // initiations race, only one stores its tranId; the other gets 409
   // instead of creating a conflicting gateway session.
@@ -124,19 +193,40 @@ export const initiatePayment = async (orderId, buyer) => {
     paymentStatus: { $in: ["unpaid", "failed"] },
   };
 
+  // Claim + durable attempt record commit together in ONE transaction:
+  // after this, the attempt exists in `payments` (INITIATED) even if a
+  // later retry takes over the order's tranId — its identity/history
+  // is never erased, and a late genuine payment for it stays findable.
+  const claimCondition = !order.tranId
+    ? { tranId: { $exists: false } }
+    : Date.now() - new Date(order.updatedAt).getTime() >= CLAIM_TTL_MS
+      ? { tranId: order.tranId }
+      : null;
+
   let claimed = null;
-  if (!order.tranId) {
-    claimed = await Order.findOneAndUpdate(
-      { ...claimFilter, tranId: { $exists: false } },
-      { $set: { tranId, paymentStatus: "unpaid" } },
-      { returnDocument: "after", lean: true }
-    );
-  } else if (Date.now() - new Date(order.updatedAt).getTime() >= CLAIM_TTL_MS) {
-    claimed = await Order.findOneAndUpdate(
-      { ...claimFilter, tranId: order.tranId },
-      { $set: { tranId, paymentStatus: "unpaid" } },
-      { returnDocument: "after", lean: true }
-    );
+  if (claimCondition) {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        claimed = await Order.findOneAndUpdate(
+          { ...claimFilter, ...claimCondition },
+          { $set: { tranId, paymentStatus: "unpaid" } },
+          { session, returnDocument: "after", lean: true }
+        );
+        if (!claimed) return;
+        await Payment.create(
+          [
+            paymentFieldsFromOrder(claimed, {
+              tranId,
+              status: "INITIATED",
+            }),
+          ],
+          { session }
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
   }
 
   if (!claimed) {
@@ -150,6 +240,8 @@ export const initiatePayment = async (orderId, buyer) => {
     throw httpError(409, "This order is not awaiting payment");
   }
 
+  // On gateway failure we only release the ORDER claim; the INITIATED
+  // attempt record stays as durable history (audit/reconciliation).
   const releaseClaim = async () => {
     await Order.findOneAndUpdate(
       { _id: order._id, tranId },
@@ -243,6 +335,30 @@ export const validateTransaction = async (valId) => {
   );
 };
 
+/**
+ * Transaction Query API by tran_id (official merchantTransIDvalidationAPI).
+ * Used to independently verify fail/cancel outcomes and for
+ * reconciliation — the only trusted source for a transaction's status
+ * when no val_id validation is available. Returns the raw gateway
+ * payload; throws 502/503 (handled by callers as "unverified").
+ */
+export const queryTransactionByTranId = async (tranId) => {
+  if (!hasStoreCredentials()) {
+    throw httpError(503, "Payment gateway is not configured on the server");
+  }
+
+  const query = new URLSearchParams({
+    tran_id: String(tranId),
+    store_id: env.SSLCOMMERZ_STORE_ID,
+    store_passwd: env.SSLCOMMERZ_STORE_PASSWORD,
+    format: "json",
+  });
+
+  return fetchJson(
+    `${gatewayBaseUrl()}/validator/api/merchantTransIDvalidationAPI.php?${query}`
+  );
+};
+
 // ---------------------------------------------------------------------------
 // Processing a gateway-confirmed transaction
 // ---------------------------------------------------------------------------
@@ -304,7 +420,14 @@ export const processValidatedPayment = async (tranId, validation) => {
     throw httpError(409, "Payment requires additional verification");
   }
 
-  const order = await Order.findOne({ tranId }).lean();
+  // Locate the order via the durable attempt record first (covers
+  // superseded attempts whose tranId the order no longer carries),
+  // falling back to the order's current tranId for legacy attempts
+  // initiated before attempt records existed.
+  const attempt = await Payment.findOne({ tranId }).lean();
+  const order = attempt
+    ? await Order.findById(attempt.orderId).lean()
+    : await Order.findOne({ tranId }).lean();
   if (!order) throw validationFailed();
 
   const validatedAmount = roundMoney(parseFloat(validation.amount));
@@ -322,53 +445,235 @@ export const processValidatedPayment = async (tranId, validation) => {
   }
 
   // 1) Preserve the VALID payment record (unique tranId = no duplicates).
-  const payment = await upsertPaymentRecord(
-    paymentFieldsFromOrder(order, {
-      status: "VALID",
-      valId: String(validation.val_id || ""),
-      cardType: String(validation.card_type || ""),
-    })
+  //    INITIATED attempts transition atomically; legacy attempts with
+  //    no record yet are inserted by the upsert (setOnInsert).
+  let payment = await Payment.findOneAndUpdate(
+    { tranId, status: "INITIATED" },
+    {
+      $set: {
+        status: "VALID",
+        valId: String(validation.val_id || ""),
+        cardType: String(validation.card_type || ""),
+      },
+    },
+    { returnDocument: "after", lean: true }
   );
+  if (!payment) {
+    payment = await upsertPaymentRecord(
+      paymentFieldsFromOrder(order, {
+        tranId,
+        status: "VALID",
+        valId: String(validation.val_id || ""),
+        cardType: String(validation.card_type || ""),
+      })
+    );
+  }
   if (!payment || payment.status !== "VALID") {
     // This tranId was already recorded with a different outcome.
     throw httpError(409, "Transaction already recorded with a different outcome");
   }
 
-  // 2) Atomically claim the order. Exactly one caller wins this update;
-  //    only the winner may deduct inventory.
+  // 1b) Superseded attempt: the gateway genuinely confirms THIS older
+  //     transaction was paid, but a newer attempt now owns the order.
+  //     The VALID record above is the durable evidence (money taken,
+  //     to be handled by the future refund flow) — but this attempt
+  //     must NOT settle the order or deduct inventory again. The
+  //     current attempt's claim stays exactly as it was.
+  if (order.tranId !== tranId) {
+    return { outcome: "superseded_paid", order, payment };
+  }
+
+  // 2) Recover or claim, then settle the inventory deduction.
+  //
+  // Crash-safety (C2): a callback can die between the payment record,
+  // the order claim, and the inventory deduction. The durable marker
+  // (order.inventoryDeducted) records whether the deduction committed:
+  //   - marker === true     -> deduction definitely happened. Never again.
+  //   - marker === undefined -> legacy order from before the marker
+  //     existed; its payment flow already deducted at purchase time.
+  //     Treat as settled — NEVER deduct historical paid orders.
+  //   - marker === false    -> deduction definitely did NOT commit
+  //     (it commits atomically with the marker, see deductInventoryOnce),
+  //     so a duplicate callback safely recovers by deducting now.
+  if (order.paymentStatus === "paid" && order.inventoryDeducted !== false) {
+    return { outcome: "already_processed", order, payment };
+  }
+  if (order.paymentStatus === "refund_pending") {
+    return { outcome: "already_processed", order, payment };
+  }
+
+  if (order.paymentStatus === "paid") {
+    // Paid, but inventoryDeducted is false: an earlier attempt crashed
+    // after claiming the order and before/at deduction. Recover it.
+    const settled = await settleInventoryDeduction(order, payment);
+    return settled.outcome === "confirmed"
+      ? { ...settled, outcome: "recovered" }
+      : settled;
+  }
+
+  // 3) Atomically claim the order. Exactly one caller wins this update;
+  //    only the winner may deduct inventory. The claim also persists
+  //    inventoryDeducted=false so any later crash is recoverable.
   const claimed = await Order.findOneAndUpdate(
     { _id: order._id, tranId, status: "pending_payment" },
-    { $set: { status: "confirmed", paymentStatus: "paid" } },
+    {
+      $set: {
+        status: "confirmed",
+        paymentStatus: "paid",
+        inventoryDeducted: false,
+      },
+    },
     { returnDocument: "after", lean: true }
   );
 
   if (!claimed) {
     const current = await Order.findById(order._id).lean();
-    const alreadyProcessed =
+    if (
       current &&
       current.tranId === tranId &&
-      (current.paymentStatus === "paid" ||
-        current.paymentStatus === "refund_pending");
-    if (alreadyProcessed) {
+      current.paymentStatus === "paid" &&
+      current.inventoryDeducted !== false
+    ) {
+      return { outcome: "already_processed", order: current, payment };
+    }
+    if (
+      current &&
+      current.tranId === tranId &&
+      current.paymentStatus === "paid"
+    ) {
+      // Lost the claim race but the winner crashed before deducting:
+      // recover through the same transactional deduction.
+      const settled = await settleInventoryDeduction(current, payment);
+      return settled.outcome === "confirmed"
+        ? { ...settled, outcome: "recovered" }
+        : settled;
+    }
+    if (
+      current &&
+      current.tranId === tranId &&
+      current.paymentStatus === "refund_pending"
+    ) {
       return { outcome: "already_processed", order: current, payment };
     }
     throw httpError(409, "Order cannot be processed for this transaction");
   }
 
-  // 3) Winner only: deduct stock atomically (never twice).
-  const deducted = await decreaseAvailableKg(order.batchId, order.quantityKg);
-  if (deducted) {
-    return { outcome: "confirmed", order: claimed, payment };
+  return settleInventoryDeduction(claimed, payment);
+};
+
+/**
+ * Deduct inventory for a claimed/paid order exactly once, durably:
+ * the stock $inc and the order's inventoryDeducted marker commit in
+ * ONE transaction, so a crash can never persist one without the
+ * other. On retry after a crash the marker proves whether the
+ * deduction already happened — $inc is never blindly re-applied.
+ * Returns "deducted" | "already" | "insufficient".
+ */
+const deductInventoryOnce = async (order) => {
+  const session = await mongoose.startSession();
+  const abortWith = (code) => {
+    const error = new Error(code);
+    error.code = code;
+    return error;
+  };
+
+  try {
+    await session.withTransaction(async () => {
+      // Reserved orders consume their reservation (both counters down,
+      // atomically with the marker below); legacy orders without a
+      // reservation use the plain availableKg deduction as before.
+      const hasReservation = order.reservationStatus === "reserved";
+      const deducted = hasReservation
+        ? await Batch.findOneAndUpdate(
+            {
+              _id: order.batchId,
+              status: "open",
+              $expr: {
+                $and: [
+                  { $gte: ["$availableKg", order.quantityKg] },
+                  {
+                    $gte: [
+                      { $ifNull: ["$reservedKg", 0] },
+                      order.quantityKg,
+                    ],
+                  },
+                ],
+              },
+            },
+            {
+              $inc: {
+                availableKg: -order.quantityKg,
+                reservedKg: -order.quantityKg,
+              },
+            },
+            { session, returnDocument: "after", lean: true }
+          )
+        : await decreaseAvailableKg(order.batchId, order.quantityKg, session);
+      if (!deducted) throw abortWith("INSUFFICIENT_STOCK");
+
+      const marked = await Order.findOneAndUpdate(
+        {
+          _id: order._id,
+          paymentStatus: "paid",
+          inventoryDeducted: { $ne: true },
+        },
+        {
+          $set: {
+            inventoryDeducted: true,
+            inventoryDeductedAt: new Date(),
+            ...(hasReservation ? { reservationStatus: "consumed" } : {}),
+          },
+        },
+        { session, returnDocument: "after", lean: true }
+      );
+      // A concurrent settler already deducted+marked (its commit made
+      // our marker guard fail): aborting rolls our $inc back.
+      if (!marked) throw abortWith("ALREADY_DEDUCTED");
+    });
+    return "deducted";
+  } catch (error) {
+    if (error?.code === "INSUFFICIENT_STOCK") return "insufficient";
+    if (error?.code === "ALREADY_DEDUCTED") return "already";
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+};
+
+/**
+ * Run the transactional deduction for a paid order and map the result
+ * to the standard outcomes. Insufficient stock keeps the VALID payment
+ * and moves the order (atomically) to cancelled + refund_pending.
+ */
+const settleInventoryDeduction = async (order, payment) => {
+  const result = await deductInventoryOnce(order);
+
+  if (result === "deducted" || result === "already") {
+    const fresh = await Order.findById(order._id).lean();
+    return {
+      outcome: result === "deducted" ? "confirmed" : "already_processed",
+      order: fresh || order,
+      payment,
+    };
   }
 
-  // Paid, but stock can no longer be fulfilled: keep the VALID payment,
-  // cancel the order for refund. No further deduction is attempted.
   const refunding = await Order.findOneAndUpdate(
-    { _id: order._id, tranId, status: "confirmed", paymentStatus: "paid" },
+    {
+      _id: order._id,
+      tranId: order.tranId,
+      status: "confirmed",
+      paymentStatus: "paid",
+    },
     { $set: { status: "cancelled", paymentStatus: "refund_pending" } },
     { returnDocument: "after", lean: true }
   );
-  return { outcome: "refund_pending", order: refunding || claimed, payment };
+  // No stock was deducted, so the reservation is simply freed
+  // (exactly once, guarded) — the money itself stays refund_pending
+  // for the future refund flow; nothing is restocked or auto-refunded.
+  if (refunding) {
+    await releaseReservationForOrder(order._id).catch(() => {});
+  }
+  return { outcome: "refund_pending", order: refunding || order, payment };
 };
 
 /** Success redirect / IPN path: always re-validate with the gateway first. */
@@ -381,47 +686,297 @@ export const handleSuccessCallback = async ({ tran_id, val_id }) => {
 // Failed / cancelled callbacks
 // ---------------------------------------------------------------------------
 
+/**
+ * Record a gateway-VERIFIED failure outcome. Transitions the attempt
+ * record INITIATED -> FAILED/CANCELLED when present (legacy attempts
+ * without a record are inserted), then — only if this tranId is still
+ * the order's live claim — marks the order failed and frees the claim
+ * for retry. A superseded attempt's outcome never touches the newer
+ * attempt's claim. Inventory is never changed by failures.
+ */
+const recordFailedOutcome = async (order, tranId, outcomeStatus, valId, cardType) => {
+  let payment = await Payment.findOneAndUpdate(
+    { tranId, status: "INITIATED" },
+    { $set: { status: outcomeStatus, valId, cardType } },
+    { returnDocument: "after", lean: true }
+  );
+  if (!payment) {
+    payment = await upsertPaymentRecord(
+      paymentFieldsFromOrder(order, {
+        tranId,
+        status: outcomeStatus,
+        valId,
+        cardType,
+      })
+    );
+  }
+  if (payment?.status === "VALID") {
+    return { outcome: "already_valid", payment };
+  }
+
+  const updated = await Order.findOneAndUpdate(
+    { _id: order._id, tranId, status: "pending_payment" },
+    { $set: { paymentStatus: "failed" }, $unset: { tranId: 1 } },
+    { returnDocument: "after", lean: true }
+  );
+
+  // Verified failure on the CURRENT claim: release the stock
+  // reservation exactly once (transactional guard inside). A
+  // superseded attempt's outcome (updated === null) never touches
+  // the newer attempt's reservation.
+  if (updated) {
+    await releaseReservationForOrder(order._id).catch((error) => {
+      // Never fail the recorded outcome because of this; the expiry
+      // sweep (reconciliation) will free the reservation later.
+      console.error(
+        `Reservation release failed for order ${order._id}: ${error.message}`
+      );
+    });
+  }
+
+  return { outcome: "recorded", order: updated || order, payment };
+};
+
+/**
+ * Handle a fail/cancel callback (browser redirect or IPN).
+ *
+ * The callback itself is NEVER trusted: anyone holding a tranId could
+ * otherwise forge a failure and clear a live claim (stranding a
+ * genuine later success). So the transaction's true status is first
+ * confirmed server-to-server via the Transaction Query API:
+ *  - gateway says VALID   -> settle through the normal validated path
+ *                            (a forged "fail" cannot block real money).
+ *  - gateway says FAILED/CANCELLED (and amount/currency match the
+ *    order, when reported) -> record that verified outcome.
+ *  - gateway unavailable / PENDING / unknown -> NO state change at
+ *    all ("unverified"); browser callers still redirect to the
+ *    failed/cancelled page, IPN callers return 502 so the gateway
+ *    retries later. The order claim stays intact throughout.
+ * `deps` exists only as a test seam for the gateway calls.
+ */
 export const handleFailedPayment = async (
   { tran_id, val_id = "", card_type = "" },
-  outcomeStatus
+  outcomeStatus,
+  deps = {}
 ) => {
+  const queryTransaction = deps.queryTransactionByTranId ?? queryTransactionByTranId;
+  const validateTx = deps.validateTransaction ?? validateTransaction;
+
   const existing = await Payment.findOne({ tranId: tran_id }).lean();
 
   // Never overwrite a VALID payment with a later fail/cancel.
   if (existing?.status === "VALID") {
     return { outcome: "already_valid", payment: existing };
   }
-  if (existing) {
+  if (existing && existing.status !== "INITIATED") {
     return { outcome: "already_recorded", payment: existing };
   }
 
-  const order = await Order.findOne({ tranId: tran_id }).lean();
+  const order = existing
+    ? await Order.findById(existing.orderId).lean()
+    : await Order.findOne({ tranId: tran_id }).lean();
   if (!order) {
     throw httpError(400, "Unknown transaction");
   }
 
-  const payment = await upsertPaymentRecord(
-    paymentFieldsFromOrder(order, {
-      status: outcomeStatus,
-      valId: String(val_id || ""),
-      cardType: String(card_type || ""),
-    })
-  );
-  if (payment?.status === "VALID") {
-    return { outcome: "already_valid", payment };
+  let gateway;
+  try {
+    gateway = await queryTransaction(tran_id);
+  } catch {
+    return { outcome: "unverified", order, payment: existing || null };
   }
 
-  // Mark the order failed and free the tranId claim so the buyer can
-  // retry with a fresh transaction. Guarded to still-pending orders:
-  // an order that meanwhile got paid is never touched. Inventory is
-  // never changed by failures (stock was never deducted).
-  const updated = await Order.findOneAndUpdate(
-    { _id: order._id, tranId: tran_id, status: "pending_payment" },
-    { $set: { paymentStatus: "failed" }, $unset: { tranId: 1 } },
-    { returnDocument: "after", lean: true }
+  const gatewayStatus = String(gateway?.status || "").toUpperCase();
+
+  if (gatewayStatus === "VALID" || gatewayStatus === "VALIDATED") {
+    const gatewayValId = String(gateway.val_id || val_id || "");
+    if (!gatewayValId) return { outcome: "unverified", order, payment: existing || null };
+    try {
+      const validation = await validateTx(gatewayValId);
+      return await processValidatedPayment(tran_id, validation);
+    } catch (error) {
+      if (error?.statusCode === 502 || error?.statusCode === 503) {
+        return { outcome: "unverified", order, payment: existing || null };
+      }
+      throw error;
+    }
+  }
+
+  if (gatewayStatus !== "FAILED" && gatewayStatus !== "CANCELLED") {
+    return { outcome: "unverified", order, payment: existing || null };
+  }
+
+  // Verified terminal failure — but only trust it for THIS order:
+  // reported amount/currency (when present) must match the order.
+  if (
+    gateway.amount !== undefined &&
+    roundMoney(parseFloat(gateway.amount)) !== order.totalAmount
+  ) {
+    return { outcome: "unverified", order, payment: existing || null };
+  }
+  if (gateway.currency && String(gateway.currency).toUpperCase() !== "BDT") {
+    return { outcome: "unverified", order, payment: existing || null };
+  }
+
+  return recordFailedOutcome(
+    order,
+    tran_id,
+    gatewayStatus,
+    String(gateway.val_id || val_id || ""),
+    String(gateway.card_type || card_type || "")
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Reconciliation (missed browser callback / IPN recovery)
+// ---------------------------------------------------------------------------
+
+// Attempts younger than this are left alone: their callbacks are
+// normally still in flight.
+const RECONCILIATION_GRACE_MS = 2 * 60 * 1000;
+
+// Single-process overlap guard (this backend runs as one process;
+// a multi-instance deployment would need a DB-level lock instead).
+let reconciliationRunning = false;
+
+/**
+ * Find stale INITIATED attempts (durable initiation records with no
+ * callback outcome) and re-check each with SSLCommerz:
+ *  - gateway VALID   -> full Validation-API check, then the SAME
+ *    idempotent settlement/recovery path as a success callback
+ *    (active attempt settles; superseded attempt is recorded VALID
+ *    as superseded_paid without touching the order or stock).
+ *  - gateway FAILED/CANCELLED -> record that verified outcome only.
+ *  - PENDING / invalid / gateway unavailable -> leave the attempt
+ *    untouched and retryable on a later run. Never marked paid/failed
+ *    on unavailable evidence.
+ * Bounded by `limit`; overlapping runs are rejected with 409.
+ * Logs only counts — no tran/val ids, secrets, or gateway payloads.
+ */
+export const reconcilePayments = async ({ limit = 20 } = {}, deps = {}) => {
+  if (reconciliationRunning) {
+    throw httpError(409, "Payment reconciliation is already running");
+  }
+  if (!hasStoreCredentials()) {
+    throw httpError(503, "Payment gateway is not configured on the server");
+  }
+
+  const queryTransaction = deps.queryTransactionByTranId ?? queryTransactionByTranId;
+  const validateTx = deps.validateTransaction ?? validateTransaction;
+
+  reconciliationRunning = true;
+  const summary = {
+    examined: 0,
+    settled: 0,
+    recovered: 0,
+    supersededPaid: 0,
+    failedRecorded: 0,
+    skipped: 0,
+    errors: 0,
+    reservationsReleased: 0,
+    results: [],
+  };
+
+  try {
+    // First free expired stock reservations (abandoned checkouts whose
+    // payment window lapsed). VALID/paid orders are consumed, never
+    // "reserved", so they are structurally excluded here; still-pending
+    // orders past expiry release exactly once via the guarded helper.
+    const expiredReservations = await Order.find({
+      reservationStatus: "reserved",
+      reservationExpiresAt: { $lt: new Date() },
+      status: "pending_payment",
+      paymentStatus: { $in: ["unpaid", "failed"] },
+    })
+      .select("_id")
+      .limit(limit)
+      .lean();
+    for (const stale of expiredReservations) {
+      if (await releaseReservationForOrder(stale._id)) {
+        summary.reservationsReleased += 1;
+      }
+    }
+    const candidates = await Payment.find({
+      status: "INITIATED",
+      createdAt: { $lt: new Date(Date.now() - RECONCILIATION_GRACE_MS) },
+    })
+      .sort({ createdAt: 1 })
+      .limit(limit)
+      .lean();
+
+    for (const attempt of candidates) {
+      summary.examined += 1;
+      try {
+        const gateway = await queryTransaction(attempt.tranId);
+        const gatewayStatus = String(gateway?.status || "").toUpperCase();
+
+        if (gatewayStatus === "VALID" || gatewayStatus === "VALIDATED") {
+          if (!gateway.val_id) {
+            summary.skipped += 1;
+            continue;
+          }
+          const validation = await validateTx(gateway.val_id);
+          const result = await processValidatedPayment(attempt.tranId, validation);
+          if (result.outcome === "confirmed") summary.settled += 1;
+          else if (result.outcome === "recovered") summary.recovered += 1;
+          else if (result.outcome === "superseded_paid") summary.supersededPaid += 1;
+          else summary.skipped += 1;
+          summary.results.push({
+            tranId: attempt.tranId,
+            orderId: String(attempt.orderId),
+            outcome: result.outcome,
+          });
+          continue;
+        }
+
+        if (gatewayStatus === "FAILED" || gatewayStatus === "CANCELLED") {
+          const order = await Order.findById(attempt.orderId).lean();
+          if (!order) {
+            summary.skipped += 1;
+            continue;
+          }
+          if (
+            gateway.amount !== undefined &&
+            roundMoney(parseFloat(gateway.amount)) !== order.totalAmount
+          ) {
+            summary.skipped += 1;
+            continue;
+          }
+          const result = await recordFailedOutcome(
+            order,
+            attempt.tranId,
+            gatewayStatus,
+            String(gateway.val_id || ""),
+            String(gateway.card_type || "")
+          );
+          summary.failedRecorded += 1;
+          summary.results.push({
+            tranId: attempt.tranId,
+            orderId: String(attempt.orderId),
+            outcome: result.outcome,
+          });
+          continue;
+        }
+
+        summary.skipped += 1;
+      } catch {
+        // Gateway unavailable or validation rejected: leave this
+        // attempt exactly as-is for a later run.
+        summary.errors += 1;
+      }
+    }
+  } finally {
+    reconciliationRunning = false;
+  }
+
+  console.log(
+    `Payment reconciliation: examined=${summary.examined} settled=${summary.settled} ` +
+      `recovered=${summary.recovered} supersededPaid=${summary.supersededPaid} ` +
+      `failedRecorded=${summary.failedRecorded} skipped=${summary.skipped} errors=${summary.errors} ` +
+      `reservationsReleased=${summary.reservationsReleased}`
   );
 
-  return { outcome: "recorded", order: updated || order, payment };
+  return summary;
 };
 
 // ---------------------------------------------------------------------------

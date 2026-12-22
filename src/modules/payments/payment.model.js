@@ -1,18 +1,20 @@
 import mongoose from "mongoose";
 
 /**
- * Payment model — one record per SSLCommerz transaction attempt that
- * reached an outcome (VALID / FAILED / CANCELLED).
+ * Payment model — one durable record per SSLCommerz transaction ATTEMPT.
  *
- * Records are created only from callbacks, after the transaction is
- * matched to our order (and, for VALID, after server-side validation
- * against SSLCommerz). `tranId` is unique: a transaction can never be
- * recorded twice, which is one half of callback idempotency (the
- * other half is the atomic order claim in payment.service.js).
- * Amounts and identities are snapshots from the order — never taken
- * from callback payloads.
+ * Created at initiation (status INITIATED, atomically with the order's
+ * tranId claim), then transitioned by callbacks/reconciliation to a
+ * terminal outcome (VALID / FAILED / CANCELLED). Keeping every attempt
+ * — including superseded ones — means a genuinely paid older attempt
+ * can always be found, validated, and safely handled instead of
+ * vanishing when a retry takes over the order. `tranId` is unique: a
+ * transaction can never be recorded twice, which is one half of
+ * callback idempotency (the other half is the atomic order claim in
+ * payment.service.js). Amounts and identities are snapshots from the
+ * order — never taken from callback payloads.
  */
-export const PAYMENT_STATUSES = ["VALID", "FAILED", "CANCELLED"];
+export const PAYMENT_STATUSES = ["INITIATED", "VALID", "FAILED", "CANCELLED"];
 
 const paymentSchema = new mongoose.Schema(
   {

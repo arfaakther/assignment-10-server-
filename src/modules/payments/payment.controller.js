@@ -4,6 +4,7 @@ import {
   initiatePaymentSchema,
   ipnCallbackSchema,
   myPaymentsQuerySchema,
+  reconcileQuerySchema,
   successCallbackSchema,
   validateWith,
 } from "./payment.validation.js";
@@ -115,12 +116,28 @@ export const successCallback = async (req, res, next) => {
   }
 };
 
+const SUCCESS_OUTCOMES = [
+  "confirmed",
+  "recovered",
+  "already_processed",
+  "superseded_paid",
+  "already_valid",
+];
+
 // POST /api/payments/fail — public gateway browser callback.
+// The service verifies the outcome with SSLCommerz before any state
+// change: a gateway-confirmed success settles and lands on the success
+// page; anything else (recorded failure, or unverified — no state
+// changed) lands on the failed page.
 export const failCallback = async (req, res, next) => {
   try {
     const body = validateWith(failedCallbackSchema, req.body);
     const result = await paymentService.handleFailedPayment(body, "FAILED");
-    return redirectToFrontend(res, "failed", result);
+    return redirectToFrontend(
+      res,
+      SUCCESS_OUTCOMES.includes(result.outcome) ? "success" : "failed",
+      result
+    );
   } catch (error) {
     next(error);
   }
@@ -131,7 +148,29 @@ export const cancelCallback = async (req, res, next) => {
   try {
     const body = validateWith(failedCallbackSchema, req.body);
     const result = await paymentService.handleFailedPayment(body, "CANCELLED");
-    return redirectToFrontend(res, "cancelled", result);
+    return redirectToFrontend(
+      res,
+      SUCCESS_OUTCOMES.includes(result.outcome) ? "success" : "cancelled",
+      result
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+// POST /api/payments/reconcile — admin only (route middleware).
+// Recovers payments whose browser callback/IPN was lost by
+// re-validating stale INITIATED attempts with SSLCommerz.
+export const reconcilePayments = async (req, res, next) => {
+  try {
+    const { limit } = validateWith(reconcileQuerySchema, req.query);
+    const summary = await paymentService.reconcilePayments({ limit });
+
+    res.status(200).json({
+      success: true,
+      message: "Payment reconciliation completed",
+      data: summary,
+    });
   } catch (error) {
     next(error);
   }
@@ -159,6 +198,14 @@ export const ipnCallback = async (req, res, next) => {
 
     if (ipnStatus === "FAILED" || ipnStatus === "CANCELLED") {
       const result = await paymentService.handleFailedPayment(body, ipnStatus);
+      // Unverifiable right now: ask the gateway to retry the IPN later
+      // instead of acknowledging a state we did not record.
+      if (result.outcome === "unverified") {
+        return res.status(502).json({
+          success: false,
+          message: "Payment verification unavailable",
+        });
+      }
       return callbackResult(res, "IPN payment recorded", result);
     }
 

@@ -125,6 +125,39 @@ const orderSchema = new mongoose.Schema(
       unique: true,
       sparse: true,
     },
+    // Durable inventory-deduction marker (Payments module). Set true in
+    // the SAME transaction that deducts batch stock after a validated
+    // payment, so a crash can never leave a paid order deducted-but-
+    // unmarked or marked-but-undeducted. Backward compatible: orders
+    // created before this field lack it (undefined) and are treated as
+    // already settled — they are never deducted again. New orders get
+    // false until their payment deduction commits.
+    inventoryDeducted: {
+      type: Boolean,
+      default: false,
+    },
+    inventoryDeductedAt: {
+      type: Date,
+    },
+    // Stock reservation lifecycle (H2): "reserved" while this pending
+    // order holds stock (see Batch.reservedKg), then exactly one of
+    // "consumed" (paid settlement deducted it) or "released" (verified
+    // payment failure, or reservation expiry). Legacy orders created
+    // before reservations existed have no value here ("none").
+    reservationStatus: {
+      type: String,
+      enum: ["none", "reserved", "released", "consumed"],
+      default: "none",
+    },
+    reservedAt: {
+      type: Date,
+    },
+    reservationExpiresAt: {
+      type: Date,
+    },
+    reservationReleasedAt: {
+      type: Date,
+    },
   },
   { timestamps: true, versionKey: false }
 );

@@ -42,6 +42,11 @@ export const myPaymentsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
+// POST /api/payments/reconcile (admin only) — bounded batch size.
+export const reconcileQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
 export const ipnCallbackSchema = z.object({
   tran_id: z.string().trim().min(1, "tran_id is required").max(30),
   val_id: z.string().trim().max(50).optional(),

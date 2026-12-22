@@ -1,11 +1,16 @@
 import { Router } from "express";
-import { verifyJwt, requireRole } from "../../middleware/auth.middleware.js";
+import {
+  verifyJwt,
+  requireRole,
+  requireAdmin,
+} from "../../middleware/auth.middleware.js";
 import {
   cancelCallback,
   failCallback,
   getMyPayments,
   initiatePayment,
   ipnCallback,
+  reconcilePayments,
   successCallback,
 } from "./payment.controller.js";
 
@@ -19,6 +24,11 @@ router.get("/payments/my-payments", verifyJwt, requireRole("user"), getMyPayment
 // and guards (only unpaid/failed pending orders, one live claim).
 router.post("/payments/initiate", verifyJwt, requireRole("user"), initiatePayment);
 router.post("/payments/retry", verifyJwt, requireRole("user"), initiatePayment);
+
+// Admin-only manual reconciliation trigger (bounded, overlap-guarded).
+// Deliberately NOT public: it must never be triggerable by buyers or
+// unauthenticated callers.
+router.post("/payments/reconcile", verifyJwt, requireAdmin, reconcilePayments);
 
 // Public callbacks: SSLCommerz (browser redirect + server-to-server
 // IPN) must be able to reach these without a session. That is safe

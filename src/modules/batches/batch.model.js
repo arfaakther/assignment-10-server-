@@ -62,6 +62,9 @@ const batchSchema = new mongoose.Schema(
         message: "Total quantity must be a whole number",
       },
     },
+    // Physically UNSOLD stock (totalKg - paid/deducted). Unchanged
+    // meaning since the batches module began — C1's soldKg derivation
+    // (totalKg - availableKg) depends on it.
     availableKg: {
       type: Number,
       required: true,
@@ -69,6 +72,20 @@ const batchSchema = new mongoose.Schema(
       validate: {
         validator: Number.isInteger,
         message: "Available quantity must be a whole number",
+      },
+    },
+    // Stock currently RESERVED by pending_payment orders (H2). Stock
+    // available for NEW reservations = availableKg - reservedKg,
+    // enforced atomically at reservation time. Settlement converts a
+    // reservation into a deduction (both counters down, in the C2
+    // transaction); verified failure/expiry releases it back.
+    reservedKg: {
+      type: Number,
+      default: 0,
+      min: [0, "Reserved quantity cannot be negative"],
+      validate: {
+        validator: Number.isInteger,
+        message: "Reserved quantity must be a whole number",
       },
     },
     pricePerKg: {

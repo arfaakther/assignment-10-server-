@@ -1,5 +1,11 @@
+import mongoose from "mongoose";
 import Order from "./order.model.js";
 import Batch from "../batches/batch.model.js";
+import {
+  reserveBatchStock,
+  releaseExpiredReservationsForBatch,
+  RESERVATION_TTL_MS,
+} from "../batches/batch.service.js";
 
 /**
  * Order business logic. Controllers handle HTTP; database and
@@ -80,7 +86,11 @@ export const createOrder = async (data, buyer) => {
       `Minimum order for this batch is ${batch.minOrderKg} kg`
     );
   }
-  if (data.quantityKg > batch.availableKg) {
+  // Fast-path availability read (the atomic reservation below is the
+  // authority under concurrency): reservable stock is what is neither
+  // sold nor already reserved by other pending orders.
+  const reservableKg = batch.availableKg - (batch.reservedKg ?? 0);
+  if (data.quantityKg > reservableKg) {
     throw httpError(409, "Requested quantity exceeds available stock");
   }
 
@@ -89,29 +99,65 @@ export const createOrder = async (data, buyer) => {
     data.quantityKg * batch.pricePerKg + batch.deliveryCharge
   );
 
-  const order = await Order.create({
-    batchId: batch._id,
-    buyerId: buyer.id,
-    operatorId: batch.operatorId,
-    cropName: batch.cropName,
-    batchTitle: batch.title,
-    batchImage: batch.image,
-    operatorName: batch.operatorName,
-    operatorEmail: batch.operatorEmail,
-    buyerName: buyer.name,
-    buyerEmail: buyer.email,
-    buyerPhone: data.buyerPhone,
-    deliveryAddress: data.deliveryAddress,
-    district: data.district,
-    quantityKg: data.quantityKg,
-    pricePerKg: batch.pricePerKg,
-    deliveryCharge: batch.deliveryCharge,
-    totalAmount,
-    status: "pending_payment",
-    paymentStatus: "unpaid",
-    // NOTE: no inventory change here. Stock is deducted later, only
-    // after validated payment, via decreaseAvailableKg (batch.service).
-  });
+  // Free expired reservations on this batch first, then reserve +
+  // create the order in ONE transaction: either both the stock
+  // reservation and the order persist, or neither does. Two buyers
+  // racing for the last stock cannot both reserve it — the atomic
+  // guard (availableKg - reservedKg >= qty) admits exactly one.
+  await releaseExpiredReservationsForBatch(batch._id);
+
+  const session = await mongoose.startSession();
+  let order;
+  try {
+    await session.withTransaction(async () => {
+      const reserved = await reserveBatchStock(
+        batch._id,
+        data.quantityKg,
+        session
+      );
+      if (!reserved) {
+        const error = new Error("INSUFFICIENT_STOCK");
+        error.code = "INSUFFICIENT_STOCK";
+        throw error;
+      }
+
+      const now = new Date();
+      order = new Order({
+        batchId: batch._id,
+        buyerId: buyer.id,
+        operatorId: batch.operatorId,
+        cropName: batch.cropName,
+        batchTitle: batch.title,
+        batchImage: batch.image,
+        operatorName: batch.operatorName,
+        operatorEmail: batch.operatorEmail,
+        buyerName: buyer.name,
+        buyerEmail: buyer.email,
+        buyerPhone: data.buyerPhone,
+        deliveryAddress: data.deliveryAddress,
+        district: data.district,
+        quantityKg: data.quantityKg,
+        pricePerKg: batch.pricePerKg,
+        deliveryCharge: batch.deliveryCharge,
+        totalAmount,
+        status: "pending_payment",
+        paymentStatus: "unpaid",
+        reservationStatus: "reserved",
+        reservedAt: now,
+        reservationExpiresAt: new Date(now.getTime() + RESERVATION_TTL_MS),
+        // Stock is deducted (reservation consumed) only after validated
+        // payment, inside the C2 transaction (payment.service).
+      });
+      await order.save({ session });
+    });
+  } catch (error) {
+    if (error?.code === "INSUFFICIENT_STOCK") {
+      throw httpError(409, "Requested quantity exceeds available stock");
+    }
+    throw error;
+  } finally {
+    await session.endSession();
+  }
 
   return order.toObject();
 };
