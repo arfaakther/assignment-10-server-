@@ -37,6 +37,9 @@ const paymentSchema = new mongoose.Schema(
       trim: true,
     },
     valId: { type: String, default: "", trim: true },
+    // Bank transaction id from the gateway validation response —
+    // required to initiate a refund for this payment (H5).
+    bankTranId: { type: String, default: "", trim: true },
     amount: {
       type: Number,
       required: true,

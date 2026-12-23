@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { validateWith } from "../crops/crop.validation.js";
 import { PAYMENT_STATUSES as GATEWAY_PAYMENT_STATUSES } from "./payment.model.js";
+import { REFUND_STATUSES } from "./refund.model.js";
 
 /**
  * Input validation for the Payments module (existing Zod setup).
@@ -41,6 +42,18 @@ export const myPaymentsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+
+// GET /api/admin/refunds
+export const refundListQuerySchema = z.object({
+  status: z.enum(REFUND_STATUSES).optional(),
+  orderId: objectId("order").optional(),
+  search: z.string().trim().min(1).max(100).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+// Route param for refund endpoints.
+export const refundIdSchema = objectId("refund");
 
 // POST /api/payments/reconcile (admin only) — bounded batch size.
 export const reconcileQuerySchema = z.object({

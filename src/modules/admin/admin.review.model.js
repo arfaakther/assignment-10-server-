@@ -13,9 +13,14 @@ import mongoose from "mongoose";
  * Derived verification status used by the Admin API:
  * - isVerified === true            -> "verified"
  * - review.status === "rejected"   -> "rejected"
- * - otherwise                      -> "pending"
+ * - otherwise (incl. "unverified") -> "pending"
+ *
+ * "unverified" records that a previously verified operator was
+ * deliberately returned to the pending pool by an admin (isVerified
+ * back to false). The operator can simply be approved again later;
+ * no batches, orders, or payments are touched by the change.
  */
-export const REVIEW_STATUSES = ["pending", "approved", "rejected"];
+export const REVIEW_STATUSES = ["pending", "approved", "rejected", "unverified"];
 
 const operatorReviewSchema = new mongoose.Schema(
   {

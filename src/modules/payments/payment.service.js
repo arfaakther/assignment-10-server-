@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import mongoose from "mongoose";
 import Order from "../orders/order.model.js";
 import Payment from "./payment.model.js";
+import Refund from "./refund.model.js";
 import Batch from "../batches/batch.model.js";
 import {
   decreaseAvailableKg,
@@ -85,6 +86,15 @@ const fetchJson = async (url, options = {}) => {
 
 const generateTranId = () =>
   `TXN${Date.now().toString(36).toUpperCase()}${crypto
+    .randomBytes(6)
+    .toString("hex")
+    .toUpperCase()}`.slice(0, 30);
+
+// Our refund reference: sent to the gateway as refund_trans_id AND
+// refe_id, so a re-submission after an uncertain attempt is deduped
+// gateway-side instead of refunding twice. _.slice keeps <=30 chars.
+const generateRefundRefId = () =>
+  `REF${Date.now().toString(36).toUpperCase()}${crypto
     .randomBytes(6)
     .toString("hex")
     .toUpperCase()}`.slice(0, 30);
@@ -454,6 +464,7 @@ export const processValidatedPayment = async (tranId, validation) => {
         status: "VALID",
         valId: String(validation.val_id || ""),
         cardType: String(validation.card_type || ""),
+        bankTranId: String(validation.bank_tran_id || ""),
       },
     },
     { returnDocument: "after", lean: true }
@@ -465,8 +476,17 @@ export const processValidatedPayment = async (tranId, validation) => {
         status: "VALID",
         valId: String(validation.val_id || ""),
         cardType: String(validation.card_type || ""),
+        bankTranId: String(validation.bank_tran_id || ""),
       })
     );
+  }
+  // Capture bankTranId even when the record was already VALID
+  // (e.g. duplicate callback) if it was missing.
+  if (payment?.status === "VALID" && !payment.bankTranId && validation.bank_tran_id) {
+    await Payment.updateOne(
+      { _id: payment._id, bankTranId: { $in: ["", null] } },
+      { $set: { bankTranId: String(validation.bank_tran_id) } }
+    ).catch(() => {});
   }
   if (!payment || payment.status !== "VALID") {
     // This tranId was already recorded with a different outcome.
@@ -480,6 +500,9 @@ export const processValidatedPayment = async (tranId, validation) => {
   //     must NOT settle the order or deduct inventory again. The
   //     current attempt's claim stays exactly as it was.
   if (order.tranId !== tranId) {
+    await ensureRefundCase(order, payment, "Superseded payment attempt was paid at the gateway").catch(
+      (error) => console.error(`Refund case creation failed: name=${error?.name} code=${error?.code ?? "n/a"}`)
+    );
     return { outcome: "superseded_paid", order, payment };
   }
 
@@ -672,6 +695,15 @@ const settleInventoryDeduction = async (order, payment) => {
   // for the future refund flow; nothing is restocked or auto-refunded.
   if (refunding) {
     await releaseReservationForOrder(order._id).catch(() => {});
+    // Durable refund case for admin processing (exactly one per
+    // payment attempt; reconciliation backfills if this ever fails).
+    await ensureRefundCase(
+      refunding,
+      payment,
+      "Validated payment could not be fulfilled from available stock"
+    ).catch((error) =>
+      console.error(`Refund case creation failed: name=${error?.name} code=${error?.code ?? "n/a"}`)
+    );
   }
   return { outcome: "refund_pending", order: refunding || order, payment };
 };
@@ -874,10 +906,34 @@ export const reconcilePayments = async ({ limit = 20 } = {}, deps = {}) => {
     skipped: 0,
     errors: 0,
     reservationsReleased: 0,
+    refundCasesCreated: 0,
     results: [],
   };
 
   try {
+    // Backfill durable refund cases for refund_pending orders that
+    // entered that state before case creation existed (or whose
+    // creation attempt failed). Idempotent via the unique
+    // paymentTranId on Refund.
+    const refundPendingOrders = await Order.find({
+      paymentStatus: "refund_pending",
+    })
+      .sort({ createdAt: 1 })
+      .limit(limit)
+      .lean();
+    for (const pendingOrder of refundPendingOrders) {
+      const validPayment = await Payment.findOne({
+        orderId: pendingOrder._id,
+        status: "VALID",
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+      if (!validPayment) continue;
+      const before = await Refund.countDocuments({ paymentTranId: validPayment.tranId });
+      await ensureRefundCase(pendingOrder, validPayment, "Backfilled during reconciliation").catch(() => {});
+      const after = await Refund.countDocuments({ paymentTranId: validPayment.tranId });
+      if (after > before) summary.refundCasesCreated += 1;
+    }
     // First free expired stock reservations (abandoned checkouts whose
     // payment window lapsed). VALID/paid orders are consumed, never
     // "reserved", so they are structurally excluded here; still-pending
@@ -973,15 +1029,371 @@ export const reconcilePayments = async ({ limit = 20 } = {}, deps = {}) => {
     `Payment reconciliation: examined=${summary.examined} settled=${summary.settled} ` +
       `recovered=${summary.recovered} supersededPaid=${summary.supersededPaid} ` +
       `failedRecorded=${summary.failedRecorded} skipped=${summary.skipped} errors=${summary.errors} ` +
-      `reservationsReleased=${summary.reservationsReleased}`
+      `reservationsReleased=${summary.reservationsReleased} refundCasesCreated=${summary.refundCasesCreated}`
   );
 
   return summary;
 };
 
 // ---------------------------------------------------------------------------
-// Buyer payment history
+// Refunds (H5)
 // ---------------------------------------------------------------------------
+
+/**
+ * Create (or fetch) the single durable refund case for a VALID payment
+ * attempt. Amount is the captured payment amount (full refund of that
+ * attempt); unique paymentTranId makes concurrent/duplicate creation
+ * return the same case. The VALID payment record is never modified
+ * here beyond enriching its bankTranId when known.
+ */
+export const ensureRefundCase = async (order, payment, reason) => {
+  if (!payment || payment.status !== "VALID") return null;
+  if (!(payment.amount > 0) || payment.amount > order.totalAmount) return null;
+
+  const fields = {
+    refundRefId: generateRefundRefId(),
+    orderId: order._id,
+    paymentTranId: payment.tranId,
+    bankTranId: payment.bankTranId || "",
+    amount: payment.amount,
+    currency: "BDT",
+    reason,
+    status: "REQUESTED",
+  };
+
+  try {
+    const created = await Refund.findOneAndUpdate(
+      { paymentTranId: payment.tranId },
+      { $setOnInsert: fields },
+      { upsert: true, setDefaultsOnInsert: true, returnDocument: "after", lean: true }
+    );
+    return created;
+  } catch (error) {
+    if (error?.code === 11000) {
+      return Refund.findOne({ paymentTranId: payment.tranId }).lean();
+    }
+    throw error;
+  }
+};
+
+// Official refund initiation (GET merchantTransIDvalidationAPI.php with
+// bank_tran_id + refund_trans_id + amount/remarks). Credentials go in
+// the query per the gateway's API design and are never logged.
+const callGatewayRefundInitiate = async ({ bankTranId, refundTransId, amount, remarks, refeId }) => {
+  const query = new URLSearchParams({
+    bank_tran_id: bankTranId,
+    refund_trans_id: refundTransId,
+    refund_amount: Number(amount).toFixed(2),
+    refund_remarks: truncate(remarks, 255),
+    refe_id: String(refeId),
+    store_id: env.SSLCOMMERZ_STORE_ID,
+    store_passwd: env.SSLCOMMERZ_STORE_PASSWORD,
+    v: "1",
+    format: "json",
+  });
+  return fetchJson(
+    `${gatewayBaseUrl()}/validator/api/merchantTransIDvalidationAPI.php?${query}`
+  );
+};
+
+// Official refund status query by gateway refund reference.
+const callGatewayRefundStatus = async (refundRefId) => {
+  const query = new URLSearchParams({
+    refund_ref_id: refundRefId,
+    store_id: env.SSLCOMMERZ_STORE_ID,
+    store_passwd: env.SSLCOMMERZ_STORE_PASSWORD,
+    format: "json",
+  });
+  return fetchJson(
+    `${gatewayBaseUrl()}/validator/api/merchantTransIDvalidationAPI.php?${query}`
+  );
+};
+
+// Resolve (and persist) the bank transaction id for a payment attempt:
+// from the stored VALID record, else from the Transaction Query API.
+const resolveBankTranId = async (refund, deps) => {
+  if (refund.bankTranId) return refund.bankTranId;
+  const payment = await Payment.findOne({ tranId: refund.paymentTranId }).lean();
+  if (payment?.bankTranId) return payment.bankTranId;
+
+  const queryByTran = deps.queryTransactionByTranId ?? queryTransactionByTranId;
+  const gateway = await queryByTran(refund.paymentTranId);
+  const bankTranId = String(gateway?.bank_tran_id || "");
+  if (bankTranId) {
+    await Refund.updateOne({ _id: refund._id }, { $set: { bankTranId } }).catch(() => {});
+    if (payment) {
+      await Payment.updateOne(
+        { _id: payment._id },
+        { $set: { bankTranId } }
+      ).catch(() => {});
+    }
+  }
+  return bankTranId;
+};
+
+// Mark a PROCESSING refund REFUNDED (atomic single winner) and, for a
+// full-amount refund of a refund_pending order, flip the order to
+// refunded. Never touches orders settled by a different attempt.
+const completeRefund = async (refund, gateway) => {
+  const refundedAt = gateway?.refunded_on && gateway.refunded_on !== "0000-00-00 00:00:00"
+    ? new Date(gateway.refunded_on)
+    : new Date();
+
+  const completed = await Refund.findOneAndUpdate(
+    { _id: refund._id, status: "PROCESSING" },
+    { $set: { status: "REFUNDED", refundedAt, failureReason: "" } },
+    { returnDocument: "after", lean: true }
+  );
+  if (!completed) {
+    return Refund.findById(refund._id).lean();
+  }
+
+  const payment = await Payment.findOne({ tranId: refund.paymentTranId }).lean();
+  if (payment && refund.amount >= payment.amount) {
+    await Order.findOneAndUpdate(
+      { _id: refund.orderId, paymentStatus: "refund_pending" },
+      { $set: { paymentStatus: "refunded" } }
+    ).catch(() => {});
+  }
+  return completed;
+};
+
+// Submit (or re-submit with the SAME refund_trans_id) a refund to the
+// gateway and map the response onto the refund record. Re-submission
+// after an uncertain attempt is safe: the gateway dedupes by
+// refund_trans_id and answers "processing" with the existing ref.
+const submitRefundToGateway = async (refund, deps) => {
+  const initiateRefund = deps.initiateGatewayRefund ?? callGatewayRefundInitiate;
+
+  let bankTranId = refund.bankTranId;
+  if (!bankTranId) {
+    bankTranId = await resolveBankTranId(refund, deps);
+  }
+  if (!bankTranId) {
+    const failed = await Refund.findOneAndUpdate(
+      { _id: refund._id, status: "PROCESSING" },
+      {
+        $set: {
+          status: "FAILED",
+          failureReason: "Missing gateway bank transaction reference for this payment",
+        },
+      },
+      { returnDocument: "after", lean: true }
+    );
+    return { outcome: "failed", refund: failed || refund };
+  }
+
+  let gateway;
+  try {
+    gateway = await initiateRefund({
+      bankTranId,
+      refundTransId: refund.refundRefId,
+      amount: refund.amount,
+      remarks: refund.reason,
+      refeId: refund.refundRefId,
+    });
+  } catch {
+    // Uncertain: the gateway may have received it. Stay PROCESSING;
+    // a later process/reconcile re-submits with the same
+    // refund_trans_id (deduped gateway-side) or queries by ref.
+    return { outcome: "processing", refund };
+  }
+
+  const gatewayStatus = String(gateway?.status || "").toLowerCase();
+  const gatewayRef = String(gateway?.refund_ref_id || "");
+
+  if (gateway?.APIConnect && gateway.APIConnect !== "DONE") {
+    // Auth/config-level rejection: retryable, not a final failure.
+    await Refund.findOneAndUpdate(
+      { _id: refund._id, status: "PROCESSING" },
+      { $set: { status: "REQUESTED", failureReason: "Gateway refund request was not accepted" } }
+    ).catch(() => {});
+    return { outcome: "retryable", refund: await Refund.findById(refund._id).lean() };
+  }
+
+  if (gatewayStatus === "success" || gatewayStatus === "processing") {
+    const updated = await Refund.findOneAndUpdate(
+      { _id: refund._id, status: "PROCESSING" },
+      {
+        $set: {
+          ...(gatewayRef ? { gatewayRefundRefId: gatewayRef } : {}),
+          failureReason: "",
+        },
+      },
+      { returnDocument: "after", lean: true }
+    );
+    return { outcome: "processing", refund: updated || refund };
+  }
+
+  const failed = await Refund.findOneAndUpdate(
+    { _id: refund._id, status: "PROCESSING" },
+    {
+      $set: {
+        status: "FAILED",
+        failureReason: truncate(gateway?.errorReason || "Gateway refund request failed", 255),
+      },
+    },
+    { returnDocument: "after", lean: true }
+  );
+  return { outcome: "failed", refund: failed || refund };
+};
+
+// Verify a PROCESSING refund against the gateway and settle its state.
+// Used by both process (already-submitted refunds) and reconcile.
+const syncRefundWithGateway = async (refund, deps = {}) => {
+  if (refund.status === "REFUNDED") {
+    return { outcome: "already_refunded", refund };
+  }
+  if (refund.status !== "PROCESSING") {
+    return { outcome: "not_processing", refund };
+  }
+
+  if (!refund.gatewayRefundRefId) {
+    // Submitted-but-unacknowledged. If the claim is fresh, another
+    // caller is mid-submission right now — do not submit again.
+    // Only a stale claim (submitter crashed/timed out) re-submits,
+    // with the same refund_trans_id the gateway dedupes on.
+    const PROCESSING_STALE_MS = 30 * 1000;
+    const claimAge = Date.now() - new Date(refund.processedAt || refund.createdAt).getTime();
+    if (claimAge < PROCESSING_STALE_MS) {
+      return { outcome: "processing", refund };
+    }
+    return submitRefundToGateway(refund, deps);
+  }
+
+  const queryStatus = deps.queryGatewayRefundStatus ?? callGatewayRefundStatus;
+  let gateway;
+  try {
+    gateway = await queryStatus(refund.gatewayRefundRefId);
+  } catch {
+    return { outcome: "unverified", refund };
+  }
+
+  const gatewayStatus = String(gateway?.status || "").toLowerCase();
+
+  if (gatewayStatus === "refunded") {
+    const completed = await completeRefund(refund, gateway);
+    return { outcome: "refunded", refund: completed };
+  }
+  if (gatewayStatus === "processing") {
+    return { outcome: "processing", refund };
+  }
+  if (gatewayStatus === "failed" || gatewayStatus === "cancelled") {
+    const failed = await Refund.findOneAndUpdate(
+      { _id: refund._id, status: "PROCESSING" },
+      {
+        $set: {
+          status: "FAILED",
+          failureReason: truncate(gateway?.errorReason || "Gateway reported the refund as failed", 255),
+        },
+      },
+      { returnDocument: "after", lean: true }
+    );
+    return { outcome: "failed", refund: failed || refund };
+  }
+  return { outcome: "unverified", refund };
+};
+
+/**
+ * Admin processing entry point. Idempotent and race-safe:
+ * REQUESTED/FAILED -> PROCESSING is claimed atomically (exactly one
+ * caller reaches the gateway); PROCESSING refunds are verified via
+ * syncRefundWithGateway; REFUNDED refunds are returned untouched.
+ */
+export const processRefund = async (refundId, adminUser, deps = {}) => {
+  if (!hasStoreCredentials()) {
+    throw httpError(503, "Payment gateway is not configured on the server");
+  }
+
+  const refund = await Refund.findById(refundId).lean();
+  if (!refund) throw httpError(404, "Refund not found");
+
+  if (refund.status === "REFUNDED") {
+    return { outcome: "already_refunded", refund };
+  }
+  if (refund.status === "PROCESSING") {
+    return syncRefundWithGateway(refund, deps);
+  }
+
+  const claimed = await Refund.findOneAndUpdate(
+    { _id: refund._id, status: { $in: ["REQUESTED", "FAILED"] } },
+    {
+      $set: {
+        status: "PROCESSING",
+        processedAt: new Date(),
+        failureReason: "",
+        requestedBy: adminUser?.id ? new mongoose.Types.ObjectId(adminUser.id) : refund.requestedBy,
+      },
+    },
+    { returnDocument: "after", lean: true }
+  );
+  if (!claimed) {
+    const current = await Refund.findById(refundId).lean();
+    if (!current) throw httpError(404, "Refund not found");
+    if (current.status === "PROCESSING") return syncRefundWithGateway(current, deps);
+    return { outcome: "already_refunded", refund: current };
+  }
+
+  return submitRefundToGateway(claimed, deps);
+};
+
+/** Admin verify-only entry point (never initiates a NEW submission
+ *  except the deduped re-submit inside sync for ref-less PROCESSING). */
+export const reconcileRefund = async (refundId, deps = {}) => {
+  if (!hasStoreCredentials()) {
+    throw httpError(503, "Payment gateway is not configured on the server");
+  }
+  const refund = await Refund.findById(refundId).lean();
+  if (!refund) throw httpError(404, "Refund not found");
+  if (refund.status === "REFUNDED") {
+    return { outcome: "already_refunded", refund };
+  }
+  if (refund.status !== "PROCESSING") {
+    throw httpError(409, "Refund has not been submitted to the gateway yet. Process it first.");
+  }
+  return syncRefundWithGateway(refund, deps);
+};
+
+export const listRefunds = async (query) => {
+  const filter = {
+    ...(query.status ? { status: query.status } : {}),
+    ...(query.orderId ? { orderId: query.orderId } : {}),
+    ...(query.search
+      ? {
+          $or: [
+            { refundRefId: { $regex: escapeRegExpForSearch(query.search), $options: "i" } },
+            { paymentTranId: { $regex: escapeRegExpForSearch(query.search), $options: "i" } },
+          ],
+        }
+      : {}),
+  };
+
+  const total = await Refund.countDocuments(filter);
+  const refunds = await Refund.find(filter)
+    .sort({ createdAt: -1 })
+    .skip((query.page - 1) * query.limit)
+    .limit(query.limit)
+    .lean();
+
+  return {
+    refunds,
+    pagination: {
+      page: query.page,
+      limit: query.limit,
+      total,
+      totalPages: Math.ceil(total / query.limit) || 0,
+    },
+  };
+};
+
+const escapeRegExpForSearch = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export const getRefundById = async (id) => {
+  const refund = await Refund.findById(id).lean();
+  if (!refund) throw httpError(404, "Refund not found");
+  return refund;
+};
+
 
 /**
  * A buyer's payment history, derived from their own orders (payments

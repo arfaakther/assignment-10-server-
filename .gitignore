@@ -11,3 +11,5 @@ logs/
 
 # OS files
 .DS_Store
+
+.vercel

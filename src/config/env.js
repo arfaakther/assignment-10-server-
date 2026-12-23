@@ -5,7 +5,7 @@ import { z } from "zod";
 dotenv.config({ quiet: true });
 
 const envSchema = z.object({
-  PORT: z.coerce.number().int().positive().default(5000),
+  PORT: z.coerce.number().int().positive().max(65535).default(5000),
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
@@ -17,9 +17,17 @@ const envSchema = z.object({
   // (this backend's own public URL). In production set this to the
   // deployed frontend origin, e.g. https://your-shop.example.com.
   FRONTEND_URL: z.url().default("http://localhost:3000"),
-  // Leave empty until you add your real MongoDB connection string.
-  // Empty is allowed for now so the health check can still run.
-  MONGODB_URI: z.string().trim().default(""),
+  // Required in every environment: the backend must never start
+  // (or report healthy) without its database. Scheme-checked here;
+  // reachability is proven by connectDB before listening.
+  MONGODB_URI: z
+    .string()
+    .trim()
+    .min(1, "MONGODB_URI is required")
+    .refine(
+      (value) => value.startsWith("mongodb://") || value.startsWith("mongodb+srv://"),
+      "MONGODB_URI must start with mongodb:// or mongodb+srv://"
+    ),
   // Better Auth settings (see src/modules/auth/auth.js).
   // BETTER_AUTH_SECRET signs sessions/cookies — generate a long random
   // value locally (e.g. `openssl rand -base64 32`) and keep it only in .env.
@@ -64,17 +72,61 @@ const envSchema = z.object({
 const parsedEnv = envSchema.safeParse(process.env);
 
 if (!parsedEnv.success) {
+  // Log only path + message per issue — never the offending VALUES
+  // (a malformed secret/URI must not end up in logs).
   console.error("Invalid environment variables:");
-  console.error(parsedEnv.error.issues);
+  for (const issue of parsedEnv.error.issues) {
+    console.error(`- ${issue.path.join(".") || "env"}: ${issue.message}`);
+  }
   throw new Error("Invalid environment variables. Check your .env file.");
 }
 
 export const env = parsedEnv.data;
 
-// A missing/short auth secret would make sessions forgeable or unstable,
-// so never start in production without a proper one. (Never print its value.)
-if (env.NODE_ENV === "production" && env.BETTER_AUTH_SECRET.length < 32) {
-  throw new Error(
-    "BETTER_AUTH_SECRET must be set to a random value of at least 32 characters in production."
-  );
+// Production hardening. A missing/short auth secret would make
+// sessions forgeable or unstable, so production refuses to start
+// without a proper one. Public URLs must be https so cookies/tokens
+// and payment callbacks never travel in cleartext. (Never print
+// secret VALUES in any of these messages.)
+if (env.NODE_ENV === "production") {
+  if (env.BETTER_AUTH_SECRET.length < 32) {
+    throw new Error(
+      "BETTER_AUTH_SECRET must be set to a random value of at least 32 characters in production."
+    );
+  }
+  for (const [name, value] of [
+    ["BETTER_AUTH_URL", env.BETTER_AUTH_URL],
+    ["FRONTEND_URL", env.FRONTEND_URL],
+    ["CLIENT_URL", env.CLIENT_URL],
+  ]) {
+    if (!value.startsWith("https://")) {
+      throw new Error(`${name} must use https:// in production`);
+    }
+  }
+}
+
+// Live SSLCommerz mode must be complete; sandbox/empty stays allowed
+// (initiation then returns a clear config error at runtime instead).
+if (env.SSLCOMMERZ_IS_LIVE) {
+  const missingLiveSettings = [
+    env.SSLCOMMERZ_STORE_ID,
+    env.SSLCOMMERZ_STORE_PASSWORD,
+    env.SSLCOMMERZ_SUCCESS_URL,
+    env.SSLCOMMERZ_FAIL_URL,
+    env.SSLCOMMERZ_CANCEL_URL,
+  ].some((value) => !value);
+  if (missingLiveSettings) {
+    throw new Error(
+      "SSLCommerz live mode requires store credentials and success/fail/cancel callback URLs to be configured."
+    );
+  }
+  for (const [name, value] of [
+    ["SSLCOMMERZ_SUCCESS_URL", env.SSLCOMMERZ_SUCCESS_URL],
+    ["SSLCOMMERZ_FAIL_URL", env.SSLCOMMERZ_FAIL_URL],
+    ["SSLCOMMERZ_CANCEL_URL", env.SSLCOMMERZ_CANCEL_URL],
+  ]) {
+    if (!value.startsWith("https://")) {
+      throw new Error(`${name} must use https:// in live mode`);
+    }
+  }
 }

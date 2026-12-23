@@ -49,5 +49,12 @@ export const buyerOrdersQuerySchema = orderListQuerySchema.extend({
   search: z.string().trim().min(1).max(100).optional(),
 });
 
+// Operator "my orders" (+ optional single-batch filter for the batch
+// order-details view). Still scoped to the operator in the service —
+// batchId can only narrow results within the operator's own orders.
+export const operatorOrdersQuerySchema = orderListQuerySchema.extend({
+  batchId: objectId("batch").optional(),
+});
+
 // Route param: must look like a MongoDB ObjectId.
 export const orderIdSchema = objectId("order");

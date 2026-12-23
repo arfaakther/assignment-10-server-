@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Batch from "../batches/batch.model.js";
 import Order from "../orders/order.model.js";
+import Payment from "../payments/payment.model.js";
 import OperatorReview from "./admin.review.model.js";
 
 /**
@@ -119,6 +120,108 @@ const paginatedUsers = async (filter, { page, limit }) => {
 };
 
 // ---------------------------------------------------------------------------
+// Valid revenue (shared by the stats card, the chart, and transactions)
+// ---------------------------------------------------------------------------
+//
+// Revenue definition — the same one the operator sales statistics use,
+// expressed over Payment records instead of orders:
+// - Only VALID payment attempts count (INITIATED/FAILED/CANCELLED never do).
+// - Exactly ONE valid attempt per order: attempts are deduped by orderId
+//   (earliest VALID wins), so a superseded attempt that was genuinely
+//   paid at the gateway can never double-count an order settled by a
+//   retry. (Plainly summing VALID records would double-count there.)
+// - The joined order must still be a successful paid order
+//   (paymentStatus "paid" + status confirmed/dispatched/delivered).
+//   This excludes VALID records whose money is being returned
+//   (order moved to refund_pending/refunded) — those records stay
+//   VALID forever by design, so they must never be summed directly.
+// - Amounts are the Payment record's captured amount (snapshot of the
+//   order total at initiation), never summed from frontend input.
+const SUCCESSFUL_ORDER_STATUSES = ["confirmed", "dispatched", "delivered"];
+const roundMoney = (amount) => Math.round((amount || 0) * 100) / 100;
+
+const dedupedValidPaymentsPipeline = () => [
+  { $match: { status: "VALID" } },
+  { $sort: { createdAt: 1 } },
+  {
+    $group: {
+      _id: "$orderId",
+      amount: { $first: "$amount" },
+      batchId: { $first: "$batchId" },
+      createdAt: { $first: "$createdAt" },
+    },
+  },
+  {
+    $lookup: {
+      from: "orders",
+      localField: "_id",
+      foreignField: "_id",
+      as: "order",
+    },
+  },
+  { $unwind: "$order" },
+  {
+    $match: {
+      "order.paymentStatus": "paid",
+      "order.status": { $in: SUCCESSFUL_ORDER_STATUSES },
+    },
+  },
+];
+
+export const getTotalValidRevenue = async () => {
+  const [result] = await Payment.aggregate([
+    ...dedupedValidPaymentsPipeline(),
+    { $group: { _id: null, total: { $sum: "$amount" } } },
+  ]);
+  return roundMoney(result?.total ?? 0);
+};
+
+// Revenue grouped by the batch's crop category snapshot. Categories
+// with no valid revenue simply do not appear (nothing is fabricated);
+// a paid order whose batch no longer resolves falls into an explicit
+// "Uncategorized" bucket rather than vanishing from the totals.
+export const getRevenueByCategory = async () => {
+  const rows = await Payment.aggregate([
+    ...dedupedValidPaymentsPipeline(),
+    {
+      $lookup: {
+        from: "batches",
+        localField: "order.batchId",
+        foreignField: "_id",
+        as: "batch",
+      },
+    },
+    {
+      $addFields: {
+        category: { $arrayElemAt: ["$batch.category", 0] },
+      },
+    },
+    {
+      $group: {
+        _id: { $ifNull: ["$category", "Uncategorized"] },
+        revenue: { $sum: "$amount" },
+        orderCount: { $sum: 1 },
+      },
+    },
+    { $sort: { revenue: -1 } },
+    {
+      $project: {
+        _id: 0,
+        category: "$_id",
+        revenue: 1,
+        orderCount: 1,
+      },
+    },
+  ]);
+
+  return rows.map((row) => ({
+    category: row.category,
+    revenue: roundMoney(row.revenue),
+    orderCount: row.orderCount,
+  }));
+};
+
+// ---------------------------------------------------------------------------
 // Dashboard statistics
 // ---------------------------------------------------------------------------
 
@@ -141,6 +244,7 @@ export const getAdminStats = async () => {
     totalOrders,
     pendingPayments,
     completedOrders,
+    totalRevenue,
     recentUsersRaw,
   ] = await Promise.all([
     collection.countDocuments({}),
@@ -159,6 +263,8 @@ export const getAdminStats = async () => {
     Order.countDocuments({ paymentStatus: "unpaid" }),
     // "Completed" = fully delivered orders.
     Order.countDocuments({ status: "delivered" }),
+    // Valid revenue: deduped VALID payments on successful paid orders.
+    getTotalValidRevenue(),
     collection
       .find({}, { projection: USER_PROJECTION })
       .sort({ createdAt: -1 })
@@ -178,6 +284,7 @@ export const getAdminStats = async () => {
     totalOrders,
     pendingPayments,
     completedOrders,
+    totalRevenue,
     recentUsers: await attachReviews(recentUsersRaw),
   };
 };
@@ -265,7 +372,18 @@ export const setOperatorVerification = async (id, status, reason, adminUser) => 
 
   const approved = status === "approved";
 
-  // 1) The middleware source of truth: user.isVerified.
+  // Unverifying only makes sense for a currently verified operator;
+  // pending/rejected operators are already unverified.
+  if (status === "unverified" && user.isVerified !== true) {
+    throw httpError(409, "This operator is not currently verified");
+  }
+
+  // 1) The middleware source of truth: user.isVerified. This is the
+  //    ONLY field changed — the account role is never touched, and no
+  //    batches, orders, or payments are modified. An unverified
+  //    operator simply fails requireVerifiedOperator (fresh DB lookup)
+  //    for publishing/managing batches until an admin approves again;
+  //    their existing batches stay exactly as they are.
   await usersCollection().updateOne(
     { _id: user._id },
     { $set: { isVerified: approved } }
@@ -276,7 +394,7 @@ export const setOperatorVerification = async (id, status, reason, adminUser) => 
     { operatorId: user._id },
     {
       status,
-      reason: approved ? "" : reason.trim(),
+      reason: status === "rejected" ? reason.trim() : "",
       reviewedBy: adminUser.id,
       reviewedAt: new Date(),
     },
@@ -356,4 +474,81 @@ export const listAdminOrders = async (query) => {
     Order.countDocuments(filter),
     query
   );
+};
+
+// ---------------------------------------------------------------------------
+// Payment transactions (actual Payment attempt records, admin-only)
+// ---------------------------------------------------------------------------
+//
+// One row per Payment record (every gateway attempt, including failed
+// and superseded ones) — deliberately NOT one row per order. Buyer /
+// operator / batch display fields come from the joined order snapshots;
+// the projection is a strict whitelist, so gateway internals (valId,
+// bankTranId, credentials) can never be returned here.
+export const listAdminTransactions = async (query) => {
+  const filter = {
+    ...(query.status ? { status: query.status } : {}),
+  };
+
+  const [result] = await Payment.aggregate([
+    { $match: filter },
+    { $sort: { createdAt: -1 } },
+    {
+      $facet: {
+        data: [
+          { $skip: (query.page - 1) * query.limit },
+          { $limit: query.limit },
+          {
+            $lookup: {
+              from: "orders",
+              localField: "orderId",
+              foreignField: "_id",
+              as: "order",
+            },
+          },
+          {
+            $addFields: {
+              orderDoc: { $arrayElemAt: ["$order", 0] },
+            },
+          },
+          {
+            $project: {
+              _id: 1,
+              tranId: 1,
+              amount: 1,
+              currency: 1,
+              status: 1,
+              cardType: 1,
+              cropName: 1,
+              buyerEmail: 1,
+              operatorEmail: 1,
+              createdAt: 1,
+              updatedAt: 1,
+              buyerName: { $ifNull: ["$orderDoc.buyerName", ""] },
+              operatorName: { $ifNull: ["$orderDoc.operatorName", ""] },
+              batchTitle: { $ifNull: ["$orderDoc.batchTitle", ""] },
+              orderCropName: { $ifNull: ["$orderDoc.cropName", ""] },
+              orderStatus: { $ifNull: ["$orderDoc.status", ""] },
+              orderPaymentStatus: { $ifNull: ["$orderDoc.paymentStatus", ""] },
+            },
+          },
+        ],
+        totalCount: [{ $count: "count" }],
+      },
+    },
+  ]);
+
+  const total = result.totalCount[0]?.count ?? 0;
+  const totalValidRevenue = await getTotalValidRevenue();
+
+  return {
+    transactions: result.data,
+    pagination: {
+      page: query.page,
+      limit: query.limit,
+      total,
+      totalPages: Math.ceil(total / query.limit) || 0,
+    },
+    totalValidRevenue,
+  };
 };

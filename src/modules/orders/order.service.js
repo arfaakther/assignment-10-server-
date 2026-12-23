@@ -231,6 +231,7 @@ export const getBuyerOrderById = async (id, buyerId) => {
 export const listOperatorOrders = async (operatorId, query) => {
   const filter = {
     operatorId,
+    ...(query.batchId ? { batchId: query.batchId } : {}),
     ...(query.status ? { status: query.status } : {}),
     ...(query.paymentStatus ? { paymentStatus: query.paymentStatus } : {}),
   };

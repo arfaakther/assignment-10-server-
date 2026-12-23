@@ -2,8 +2,8 @@ import * as orderService from "./order.service.js";
 import {
   buyerOrdersQuerySchema,
   createOrderSchema,
+  operatorOrdersQuerySchema,
   orderIdSchema,
-  orderListQuerySchema,
   validateWith,
 } from "./order.validation.js";
 
@@ -55,7 +55,7 @@ export const getMyOrders = async (req, res, next) => {
 // GET /api/orders/operator/mine — orders on this operator's batches.
 export const getOperatorOrders = async (req, res, next) => {
   try {
-    const query = validateWith(orderListQuerySchema, req.query);
+    const query = validateWith(operatorOrdersQuerySchema, req.query);
     const { orders, pagination } = await orderService.listOperatorOrders(
       req.user.id,
       query
