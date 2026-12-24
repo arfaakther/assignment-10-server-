@@ -7,6 +7,7 @@ import paymentRoutes from "../modules/payments/payment.routes.js";
 import adminRoutes from "../modules/admin/admin.routes.js";
 import operatorSalesRoutes from "../modules/operator/operator-sales.routes.js";
 import aiRoutes from "../modules/ai/ai.routes.js";
+import imgbbRoutes from "../modules/uploads/imgbb.routes.js";
 
 const router = Router();
 
@@ -24,6 +25,8 @@ router.use(paymentRoutes);
 router.use(operatorSalesRoutes);
 // AI assistant also BEFORE admin (same router-level middleware reason).
 router.use(aiRoutes);
+// Image uploads (admin/operator) also BEFORE admin for the same reason.
+router.use(imgbbRoutes);
 router.use(adminRoutes);
 
 export default router;

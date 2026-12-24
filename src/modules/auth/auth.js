@@ -25,8 +25,45 @@ const hasGoogleCredentials = Boolean(
   env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
 );
 
+// Origins allowed to make credentialed auth requests (CSRF protection).
+// Built from the environment so production, preview, and local origins
+// stay correct without code edits — keep this in sync with the CORS
+// allow-list in src/app.js (both come from CLIENT_URL / FRONTEND_URL).
+// Better Auth automatically also trusts the BETTER_AUTH_URL origin.
+//
+// NOTE on BETTER_AUTH_URL in production: because the frontend proxies
+// /api/auth/* to this backend server-side (same-origin auth), the public
+// auth origin is the FRONTEND origin. So in Vercel set
+// BETTER_AUTH_URL=https://krishihaat-bd.vercel.app and register this in
+// Google Cloud Console as the OAuth redirect URI:
+//   https://krishihaat-bd.vercel.app/api/auth/callback/google
+// That is what makes the OAuth state/session cookies first-party.
+const stripTrailingSlashes = (value) =>
+  typeof value === "string" ? value.replace(/\/+$/, "") : value;
+
 const trustedOrigins = [
-  ...new Set([env.CLIENT_URL, env.BETTER_AUTH_URL].filter(Boolean)),
+  ...new Set(
+    [
+      env.CLIENT_URL,
+      env.FRONTEND_URL,
+      env.BETTER_AUTH_URL,
+      "https://krishihaat-bd.vercel.app",
+      "https://krishi-haat-virid.vercel.app",
+      // Local Next.js dev server (only trusted outside production).
+      env.NODE_ENV !== "production" ? "http://localhost:3000" : null,
+    ]
+      .filter(Boolean)
+      .map(stripTrailingSlashes)
+      .map((value) => {
+        // trustedOrigins entries are origins (scheme + host), so drop
+        // any path a full URL value might carry.
+        try {
+          return new URL(value).origin;
+        } catch {
+          return value;
+        }
+      })
+  ),
 ];
 
 // Initialize Better Auth only AFTER MongoDB is connected.

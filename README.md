@@ -90,7 +90,7 @@ Copy `.env.example` to `.env` and fill in your own values. **Never commit
 | `FRONTEND_URL` | Frontend origin for post-payment buyer redirects | `http://localhost:3000` |
 | `MONGODB_URI` | MongoDB connection string | `mongodb://localhost:27017/cropshop` or your Atlas `mongodb+srv://…` URI |
 | `BETTER_AUTH_SECRET` | Signs sessions/cookies — generate a long random value (`openssl rand -base64 32`); required (32+ chars) in production | *(your secret)* |
-| `BETTER_AUTH_URL` | This backend's public URL (OAuth callbacks, JWT issuer) | `http://localhost:5000` |
+| `BETTER_AUTH_URL` | Public auth origin — the **frontend** origin, because the frontend rewrites `/api/auth/*` to this backend (same-origin cookies; OAuth callbacks, JWT issuer) | `http://localhost:3000` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional Google sign-in; leave empty to disable | *(empty)* |
 | `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD` | Your SSLCommerz sandbox/live store credentials | *(from merchant panel)* |
 | `SSLCOMMERZ_IS_LIVE` | `false` = sandbox, `true` = live | `false` |

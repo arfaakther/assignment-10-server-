@@ -56,10 +56,22 @@ const ensureApplicationInitialized = async (req, res, next) => {
 // Security headers.
 app.use(helmet());
 
-// CORS.
+// CORS. Auth itself is same-origin in the browser (the frontend
+// rewrites /api/auth/* here server-side), but the data APIs are called
+// directly from the frontend origin with a Bearer JWT, so that origin
+// must be allowed here with credentials. Accept both configured
+// frontend origins (deduped, trailing slashes removed) so a single
+// mis-set variable cannot silently break cross-origin calls.
+const corsOrigins = [
+  ...new Set(
+    [env.CLIENT_URL, env.FRONTEND_URL]
+      .filter(Boolean)
+      .map((value) => value.replace(/\/+$/, ""))
+  ),
+];
 app.use(
   cors({
-    origin: env.CLIENT_URL,
+    origin: corsOrigins,
     credentials: true,
   })
 );
@@ -92,7 +104,13 @@ app.all("/api/auth/*splat", async (req, res, next) => {
   }
 });
 
-// Body parsers.
+// Body parsers. Image uploads carry the file as base64 JSON, which is
+// larger than the default 100kb limit, so /api/uploads gets a scoped
+// larger limit (8mb ≈ 6MB decoded; the service enforces a 5MB decoded
+// image cap). This parser runs first for that path only; the global
+// parsers below stay at their existing limits for everything else.
+app.use("/api/uploads", express.json({ limit: "8mb" }));
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());

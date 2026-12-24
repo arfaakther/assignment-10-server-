@@ -9,14 +9,22 @@ const envSchema = z.object({
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
-  // Frontend (Next.js) origin allowed by CORS
-  CLIENT_URL: z.url().default("http://localhost:3000"),
+  // Frontend (Next.js) origin allowed by CORS. Trailing slashes are
+  // stripped so "https://example.com" and "https://example.com/" are
+  // treated as the same origin by CORS/trustedOrigins checks.
+  CLIENT_URL: z
+    .url()
+    .default("http://localhost:3000")
+    .transform((value) => value.replace(/\/+$/, "")),
   // Frontend origin used to build buyer redirects after payment
   // callbacks (success/fail/cancel pages). Validated as a URL at
   // startup; kept separate from CLIENT_URL (CORS) and BETTER_AUTH_URL
   // (this backend's own public URL). In production set this to the
   // deployed frontend origin, e.g. https://your-shop.example.com.
-  FRONTEND_URL: z.url().default("http://localhost:3000"),
+  FRONTEND_URL: z
+    .url()
+    .default("http://localhost:3000")
+    .transform((value) => value.replace(/\/+$/, "")),
   // Required in every environment: the backend must never start
   // (or report healthy) without its database. Scheme-checked here;
   // reachability is proven by connectDB before listening.
@@ -36,11 +44,25 @@ const envSchema = z.object({
   BETTER_AUTH_SECRET: z.string().trim().default(""),
   // Public base URL of this backend. Better Auth uses it for OAuth
   // callbacks and as the JWT issuer/audience.
-  BETTER_AUTH_URL: z.url().default("http://localhost:5000"),
+  // Public auth origin. In the same-origin proxy setup this is the
+  // FRONTEND origin in production (https://krishihaat-bd.vercel.app),
+  // because the frontend rewrites /api/auth/* to this backend and
+  // Better Auth builds the Google redirect_uri from this value:
+  //   <BETTER_AUTH_URL>/api/auth/callback/google
+  // Locally use the Next.js origin (http://localhost:3000).
+  BETTER_AUTH_URL: z
+    .url()
+    .default("http://localhost:3000")
+    .transform((value) => value.replace(/\/+$/, "")),
   // Google OAuth credentials. Empty until you create them in Google Cloud
   // Console; Google sign-in stays disabled while either value is empty.
   GOOGLE_CLIENT_ID: z.string().trim().default(""),
   GOOGLE_CLIENT_SECRET: z.string().trim().default(""),
+  // ImgBB image hosting (backend only — never expose to the frontend).
+  // Get a free key at https://api.imgbb.com. Optional at startup like
+  // Gemini: while empty the backend runs normally and the image upload
+  // endpoint returns a clear "not configured" error instead.
+  IMGBB_API_KEY: z.string().trim().default(""),
   // SSLCommerz payment gateway. All optional at startup: while the store
   // credentials or callback URLs are empty, the backend still runs and
   // payment initiation returns a clear "not configured" error instead.
@@ -88,7 +110,15 @@ export const env = parsedEnv.data;
 // without a proper one. Public URLs must be https so cookies/tokens
 // and payment callbacks never travel in cleartext. (Never print
 // secret VALUES in any of these messages.)
-if (env.NODE_ENV === "production") {
+// Vercel sets VERCEL_ENV=production on production deployments even when
+// NODE_ENV is not customized in the dashboard, so treat either signal
+// as production — otherwise a missing secret or http:// URL would pass
+// silently in production.
+const isProduction =
+  env.NODE_ENV === "production" ||
+  process.env.VERCEL_ENV === "production";
+
+if (isProduction) {
   if (env.BETTER_AUTH_SECRET.length < 32) {
     throw new Error(
       "BETTER_AUTH_SECRET must be set to a random value of at least 32 characters in production."
